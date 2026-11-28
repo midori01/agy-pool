@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -893,21 +893,25 @@ def decode_jwt_payload(jwt_str):
     return {}
 
 
-def fetch_google_profile_name(access_token):
-    """Attempts to query Google UserInfo endpoint to retrieve the user's profile display name."""
+def fetch_google_userinfo(access_token):
+    """Queries the Google UserInfo endpoint; returns its JSON object, or {} on any failure."""
     if not access_token:
-        return None
+        return {}
     try:
         req = urllib.request.Request("https://www.googleapis.com/oauth2/v3/userinfo")
         req.add_header("Authorization", f"Bearer {access_token}")
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", "ignore"))
-            name = data.get("name") or data.get("given_name")
-            if name:
-                return str(name).strip()
+            return data if isinstance(data, dict) else {}
     except Exception:
-        pass
-    return None
+        return {}
+
+
+def fetch_google_profile_name(access_token):
+    """Attempts to query Google UserInfo endpoint to retrieve the user's profile display name."""
+    data = fetch_google_userinfo(access_token)
+    name = data.get("name") or data.get("given_name")
+    return str(name).strip() if name else None
 
 
 def backfill_account_names(pool):
@@ -1691,29 +1695,33 @@ def import_current():
             print(f"{CLR_YELLOW}No refresh_token found in existing token file.{CLR_RESET}")
             return False
 
-        id_tok = data.get("id_token", "")
+        id_tok = data.get("id_token") or ""
         payload = decode_jwt_payload(id_tok)
-        email = payload.get("email") or "primary_user@gmail.com"
+        email = payload.get("email")
         name = payload.get("name") or payload.get("given_name")
-        if not name and tok.get("access_token"):
-            name = fetch_google_profile_name(tok["access_token"])
+        if (not email or not name) and tok.get("access_token"):
+            info = fetch_google_userinfo(tok["access_token"])
+            email = email or info.get("email")
+            name = name or info.get("name") or info.get("given_name")
 
-        account_data = {
-                "email": email,
-                "refresh_token": rf,
-                "access_token": tok.get("access_token"),
-                "token_expiry": 0,
-                "id_token": id_tok,
-        }
+        # agy may rewrite its token file without an id_token; never let a missing id_token or email wipe
+        # existing fields or split one Google account into two pool entries
+        account_data = {"refresh_token": rf, "access_token": tok.get("access_token"), "token_expiry": 0}
+        if email:
+            account_data["email"] = email
+        if id_tok:
+            account_data["id_token"] = id_tok
         if name:
             account_data["name"] = name
         def upsert(pool):
-            existing = next((a for a in pool["accounts"] if a.get("email") == email), None)
+            existing = next((a for a in pool["accounts"] if a.get("refresh_token") == rf), None)
+            if not existing and email:
+                existing = next((a for a in pool["accounts"] if a.get("email") == email), None)
             if existing:
-                existing.update(account_data)
-                if name and not existing.get("name"):
-                    existing["name"] = name
+                existing.update({k: v for k, v in account_data.items() if k != "name" or not existing.get("name")})
                 return dict(existing)
+            if not email:
+                return None
             acc = dict(account_data, id=_next_account_id(pool["accounts"]), name=name, request_count=0,
                        gen_count=0, error_count=0, created_at=int(time.time()), last_quota={})
             pool["accounts"].append(acc)
@@ -1721,6 +1729,10 @@ def import_current():
                 pool["active_account_id"] = acc["id"]
             return dict(acc)
         acc = pool_transaction(upsert)
+        if not acc:
+            print(f"{CLR_RED}[Error] Could not determine the account's email (no id_token and UserInfo failed); "
+                  f"run 'agy-pool login' instead.{CLR_RESET}")
+            return False
 
         try:
             query_quota(acc)

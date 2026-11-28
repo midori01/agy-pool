@@ -1127,6 +1127,38 @@ class AgyPoolTest(unittest.TestCase):
         acc_a = next(a for a in pool if a["email"] == "a@example.test")
         self.assertEqual(acc_a["refresh_token"], "new-refresh-a")
 
+    def test_import_current_dedupes_by_refresh_token_without_id_token(self):
+        acc = account("a")
+        acc["name"] = "Custom Alias"
+        acc["id_token"] = "kept-id-token"
+        self.save_accounts([acc])
+
+        def write_token(refresh, id_token=""):
+            with open(agy_pool.AGY_TOKEN_FILE, "w", encoding="utf-8") as f:
+                json.dump({"token": {"access_token": "fresh-tok", "refresh_token": refresh}, "id_token": id_token}, f)
+
+        write_token("refresh-a")
+        with mock.patch.object(agy_pool, "fetch_google_userinfo", return_value={}), \
+                mock.patch.object(agy_pool, "query_quota", side_effect=RuntimeError("offline")):
+            self.assertTrue(agy_pool.import_current())
+            pool = agy_pool.load_pool()["accounts"]
+            self.assertEqual(len(pool), 1)
+            self.assertEqual(pool[0]["email"], "a@example.test")
+            self.assertEqual(pool[0]["id_token"], "kept-id-token")
+            self.assertEqual(pool[0]["name"], "Custom Alias")
+            self.assertEqual(pool[0]["access_token"], "fresh-tok")
+
+            write_token("refresh-unknown")
+            self.assertFalse(agy_pool.import_current())
+            self.assertEqual(len(agy_pool.load_pool()["accounts"]), 1)
+
+        with mock.patch.object(agy_pool, "fetch_google_userinfo", return_value={"email": "b@example.test", "name": "Bob"}), \
+                mock.patch.object(agy_pool, "query_quota", side_effect=RuntimeError("offline")):
+            self.assertTrue(agy_pool.import_current())
+            pool = agy_pool.load_pool()["accounts"]
+            self.assertEqual([a["email"] for a in pool], ["a@example.test", "b@example.test"])
+            self.assertEqual(pool[1]["name"], "Bob")
+
     def test_daemon_info_and_outdated_detection(self):
         agy_pool.ensure_dirs()
         # 1. Non-existent PID file

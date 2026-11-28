@@ -5,6 +5,15 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-11-29
+
+### Fixed
+- **Duplicate Accounts from `import-current`**:
+  - `import-current` now matches existing accounts by refresh token first and email second. When agy's token file carried no `id_token`, the email fell back to the placeholder `primary_user@gmail.com`, so re-importing an account already in the pool added it a second time and double-counted its quota in rotation and forecasts.
+  - A missing email is now looked up through Google UserInfo (new `fetch_google_userinfo`, shared with `fetch_google_profile_name`); if it still cannot be determined and the account is not already in the pool, the import is refused instead of storing a placeholder.
+  - Re-importing no longer clears a stored `id_token` or overwrites a custom account name.
+  - Added a unit test for refresh-token dedup, refusal without an email and UserInfo email lookup (152/152 passing).
+
 ## [1.0.0] - 2026-11-28
 
 First stable release, ending the 0.1.0 beta series. From here on agy-pool follows Semantic Versioning: bug fixes bump the patch version, backward-compatible features bump the minor version, and incompatible changes to commands, configuration or storage format bump the major version.
