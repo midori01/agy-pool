@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -1031,6 +1031,21 @@ def _is_quota_error(status, body):
     ))
 
 
+def _quota_exhausted_reset(body):
+    """Reset time of a QUOTA_EXHAUSTED error body, or None (free-tier quota summaries keep reading full)."""
+    try:
+        err = json.loads(body)
+        err = (err[0] if isinstance(err, list) else err)["error"]
+        details = {d.get("@type", "").rsplit(".", 1)[-1]: d for d in err.get("details", [])}
+        info = details["ErrorInfo"]
+        if info.get("reason") != "QUOTA_EXHAUSTED":
+            return None
+        reset = _parse_iso_or_timestamp(info.get("metadata", {}).get("quotaResetTimeStamp"))
+        return reset or time.time() + float(details["RetryInfo"]["retryDelay"].rstrip("s"))
+    except Exception:
+        return None
+
+
 def _is_auth_error(status, body):
     if status == 401:
         return True
@@ -1147,6 +1162,14 @@ def _recompute_compat_quota(quota_data):
     else:
         quota_data.pop("remaining_fraction", None)
         quota_data.pop("reset_time", None)
+
+
+def _apply_quota_exhaustion(account, quota_data):
+    """Keep a quota the backend reported as exhausted at zero until its reset time."""
+    until = account.get("quota_exhausted_until", 0)
+    if until > time.time():
+        quota_data["gemini_5h"] = {"fraction": 0.0, "reset_time": until}
+        _recompute_compat_quota(quota_data)
 
 
 def _fetch_available_models_quota(headers, quota_data):
@@ -1319,6 +1342,7 @@ def query_quota(account, force_refresh_token=False):
             raise fallback_error from quota_error
 
     _recompute_compat_quota(quota_data)
+    _apply_quota_exhaustion(account, quota_data)
     quota_data["updated_at"] = int(time.time())
     account["last_quota"] = quota_data
 
@@ -4847,14 +4871,20 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                 pool["active_account_id"] = stored["id"]
         pool_transaction(update)
 
-    def _record_quota_error(self, account):
+    def _record_quota_error(self, account, err_body):
+        reset = _quota_exhausted_reset(err_body)
         def update(pool):
             stored = _find_account(pool, account)
             if stored:
-                stored["rate_limited_until"] = time.time() + 300
                 quota = stored.get("last_quota")
-                if isinstance(quota, dict):
-                    quota["updated_at"] = 0
+                if reset:
+                    stored["quota_exhausted_until"] = reset
+                    if isinstance(quota, dict):
+                        _apply_quota_exhaustion(stored, quota)
+                else:
+                    stored["rate_limited_until"] = time.time() + 300
+                    if isinstance(quota, dict):
+                        quota["updated_at"] = 0
                 stored["error_count"] = stored.get("error_count", 0) + 1
         pool_transaction(update)
 
@@ -5093,7 +5123,7 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
 
                 # Failover on 429 (ResourceExhausted / Quota Exceeded) or 403 quota exhaustion
                 elif _is_quota_error(e.code, err_body):
-                    self._record_quota_error(acc)
+                    self._record_quota_error(acc, err_body)
                     sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [FAILOVER] Account {display_account_name(acc)} hit rate limit/quota error! Auto-switching to next account...\n")
                     sys.stderr.flush()
                     continue

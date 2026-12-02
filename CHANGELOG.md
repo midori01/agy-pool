@@ -5,6 +5,14 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-02
+
+### Fixed
+- **Exhausted Free-Tier Accounts Shown as Full**:
+  - For free-tier accounts the backend's quota data (`fetchAvailableModels` `quotaInfo`) keeps reporting `remainingFraction: 1` with a reset 7 days out even after the quota is used up, while generation requests fail with HTTP 429 `QUOTA_EXHAUSTED`. The dashboard showed these accounts as `Cooldown` with a 100% bar, and rotation retried them every 5 minutes.
+  - A 429 whose body carries `QUOTA_EXHAUSTED` now records the real reset time from `quotaResetTimeStamp` (or `RetryInfo.retryDelay`) as `quota_exhausted_until`. Until then the account's quota is held at 0% with that reset time, also across quota refreshes, so the dashboard shows `Exhausted` with the actual recovery time and rotation keeps the account in the depleted tier instead of cycling it through 5-minute cooldowns.
+  - Other 429s (plain rate limits) keep the 5-minute cooldown.
+
 ## [1.0.1] - 2026-11-29
 
 ### Fixed
