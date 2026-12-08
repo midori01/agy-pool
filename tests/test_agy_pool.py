@@ -576,6 +576,29 @@ class AgyPoolTest(unittest.TestCase):
         # Quota remains intact, not depleted
         self.assertEqual(acc_a.get("last_quota", {}).get("remaining_fraction"), 1.0)
 
+    def test_503_fails_over_and_capacity_sets_cooldown(self):
+        self.save_accounts([account("a"), account("b"), account("c")])
+        capacity = json.dumps({"error": {"code": 503, "message": "No capacity available for model gemini-4-hydrogen-high on the server",
+                                         "status": "UNAVAILABLE", "details": [{"reason": "MODEL_CAPACITY_EXHAUSTED"}]}}).encode()
+        unavailable = json.dumps({"error": {"code": 503, "message": "The service is currently unavailable.",
+                                            "status": "UNAVAILABLE"}}).encode()
+        scenario = Scenario({
+            "token-a": [(503, capacity, {})],
+            "token-b": [(503, unavailable, {})],
+            "token-c": [(200, b"success-from-c", {})],
+        })
+        proxy = self.start_proxy(scenario)
+        status, body, _ = self.request(proxy, "/v1internal:streamGenerateContent")
+        self.assertEqual((status, body), (200, b"success-from-c"))
+        self.assertEqual([call[0] for call in scenario.calls], ["token-a", "token-b", "token-c"])
+
+        accounts = {a["id"]: a for a in agy_pool.load_pool()["accounts"]}
+        now = time.time()
+        self.assertGreater(accounts["a"].get("rate_limited_until", 0), now)
+        self.assertLessEqual(accounts["a"]["rate_limited_until"], now + agy_pool.CAPACITY_COOLDOWN + 5)
+        self.assertIsNone(accounts["a"].get("status"))
+        self.assertEqual(accounts["b"].get("rate_limited_until", 0), 0)
+
     def test_generic_400_does_not_failover(self):
         self.save_accounts([account("a"), account("b")])
         bad_req = json.dumps({
@@ -3377,6 +3400,33 @@ class AgyPoolTest(unittest.TestCase):
         self.assertIsNone(stored.get("status"))
         self.assertIsNone(stored.get("validation_url"))
         self.assertIsNone(stored.get("rate_limited_until"))
+
+    def test_query_quota_free_plan_keeps_restriction_until_cooldown_ends(self):
+        def run(acc):
+            license_err = urllib.error.HTTPError(
+                "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary", 403, "Forbidden", {},
+                io.BytesIO(b'{"error": {"code": 403, "message": "You do not have a valid license of this product."}}'))
+            models = mock.MagicMock()
+            models.__enter__.return_value = models
+            models.read.return_value = json.dumps({"models": {"gemini-4-hydrogen-high": {
+                "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-15T10:00:00Z"}}}}).encode()
+            with mock.patch.object(agy_pool, "refresh_token", return_value="test-token"), \
+                 mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=[license_err, models]):
+                return agy_pool.query_quota(acc)
+
+        acc = account("acc_free")
+        acc["status"] = "validation_required"
+        acc["rate_limited_until"] = time.time() + 86400
+        self.save_accounts([acc])
+        res = run(acc)
+        self.assertEqual(res.get("plan"), "free")
+        self.assertEqual(acc["status"], "validation_required")
+        self.assertEqual(agy_pool.load_pool()["accounts"][0].get("status"), "validation_required")
+
+        acc["rate_limited_until"] = time.time() - 1
+        run(acc)
+        self.assertNotIn("status", acc)
+        self.assertIsNone(agy_pool.load_pool()["accounts"][0].get("status"))
 
     def test_query_quota_fallback_validation_error_classified(self):
         acc = account("acc_unrestricted")

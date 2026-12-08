@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -199,6 +199,7 @@ _MODEL_UNAVAILABLE = {}
 _MODEL_UNAVAILABLE_LOCK = threading.Lock()
 ACCOUNT_MODELS_TTL = 1800
 TRANSIENT_404_RETRIES = 2
+CAPACITY_COOLDOWN = 60
 _ACCOUNT_MODELS = {}
 _MODEL_MAX_OUTPUT = {}
 _ACCOUNT_MODELS_LOCK = threading.Lock()
@@ -1018,6 +1019,14 @@ def _is_license_error(status, body):
     return "valid license" in text
 
 
+def _is_capacity_error(status, body):
+    """503 from the backend running out of model capacity; free-tier requests hit this first."""
+    if status != 503:
+        return False
+    text = body.decode("utf-8", errors="ignore").lower() if isinstance(body, (bytes, bytearray)) else str(body).lower()
+    return "model_capacity_exhausted" in text or "no capacity available" in text
+
+
 def _is_quota_error(status, body):
     if status == 429:
         return True
@@ -1347,8 +1356,12 @@ def query_quota(account, force_refresh_token=False):
     account["last_quota"] = quota_data
 
     had_restriction = account.get("status") in ("validation_required", "auth_error")
+    # A free-tier quota comes from the model list, which stays readable while generation is refused (e.g. the
+    # free tier awaiting account verification), so it lifts a restriction only once its cooldown has run out
+    if had_restriction and quota_data.get("plan") == "free" and account.get("rate_limited_until", 0) > time.time():
+        had_restriction = False
     # Quota successfully retrieved! Clear any lingering validation/auth restriction
-    if had_restriction or account.get("status") in ("validation_required", "auth_error"):
+    if had_restriction:
         account.pop("status", None)
         account.pop("validation_url", None)
         account.pop("rate_limited_until", None)
@@ -4921,6 +4934,14 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                     stored["last_quota"]["remaining_fraction"] = 0.0
         pool_transaction(update)
 
+    def _record_capacity_error(self, account):
+        def update(pool):
+            stored = _find_account(pool, account)
+            if stored:
+                stored["rate_limited_until"] = time.time() + CAPACITY_COOLDOWN
+                stored["error_count"] = stored.get("error_count", 0) + 1
+        pool_transaction(update)
+
     def _record_transport_error(self, account):
         def update(pool):
             stored = _find_account(pool, account)
@@ -5125,6 +5146,16 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                 elif _is_quota_error(e.code, err_body):
                     self._record_quota_error(acc, err_body)
                     sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [FAILOVER] Account {display_account_name(acc)} hit rate limit/quota error! Auto-switching to next account...\n")
+                    sys.stderr.flush()
+                    continue
+
+                # Failover on 503: the backend is out of capacity for this account or briefly unavailable
+                elif e.code == 503:
+                    capacity = _is_capacity_error(e.code, err_body)
+                    if capacity:
+                        self._record_capacity_error(acc)
+                    note = f"out of model capacity (cooldown {CAPACITY_COOLDOWN}s)" if capacity else "unavailable"
+                    sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [FAILOVER] Account {display_account_name(acc)} {note} (HTTP 503)! Auto-switching to next account...\n")
                     sys.stderr.flush()
                     continue
 
