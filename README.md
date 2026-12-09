@@ -1,6 +1,6 @@
 # agy-pool: Antigravity Multi-Account Quota Pool & Intelligent Load Balancer Suite
 
-[![Version](https://img.shields.io/badge/version-1.0.3-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.1.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20macOS-green.svg)](#)
 [![Python: 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](#)
@@ -117,6 +117,20 @@ agy-pool config fallback_model off
 
 # Environment variable override
 export AGY_FALLBACK_MODEL="off"
+```
+
+### Rotation Strategy
+
+`agy-pool config strategy <name>` (or `s` in `agy-pool top`) picks how generation requests are routed:
+- **`max_quota`** (default): Reset-aware capacity scheduling across the pool.
+- **`least_used`**: Lowest generation count first.
+- **`round_robin`**: Sequential rotation.
+- **`single`**: Only the active account (`[* Active]`, chosen with `agy-pool switch <ID>`). No rotation and no failover: errors from that account, including HTTP 429 and 503, go straight to the client, and only provably uncommitted transport errors are retried on the same account (up to 2 times). The active account is never switched automatically.
+
+```bash
+agy-pool switch 1
+agy-pool config strategy single
+agy-pool config strategy max_quota
 ```
 
 ```text

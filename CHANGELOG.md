@@ -5,6 +5,15 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-09
+
+### Added
+- **Single-Account Strategy (`single`)**:
+  - `agy-pool config strategy single` (also in the `top` dashboard's `s` cycle) routes every generation request to the active account only, whatever its quota or cooldown state. There is no rotation and no failover: the account's own upstream error (e.g. HTTP 429 or 503) is returned to the client unchanged instead of the generic pool-exhausted 503.
+  - Provably uncommitted transport errors are retried on the same account up to 2 times (`SINGLE_TRANSPORT_RETRIES`).
+  - The active account is never switched automatically in this mode; it changes only through `agy-pool switch`. If the active account no longer exists, the first account is used.
+  - Added unit tests for candidate ordering, error pass-through, same-account transport retries, keeping the active account, and the config value (159/159 passing).
+
 ## [1.0.3] - 2026-12-08
 
 ### Fixed

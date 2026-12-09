@@ -599,6 +599,71 @@ class AgyPoolTest(unittest.TestCase):
         self.assertIsNone(accounts["a"].get("status"))
         self.assertEqual(accounts["b"].get("rate_limited_until", 0), 0)
 
+    def use_single_strategy(self):
+        agy_pool.pool_transaction(lambda pool: pool.update(strategy="single"))
+
+    def test_single_strategy_orders_only_the_active_account(self):
+        a, b, c = account("a"), account("b"), account("c")
+        b["rate_limited_until"] = time.time() + 600
+        b["last_quota"] = {"remaining_fraction": 0.0}
+        pool = {"active_account_id": "b"}
+        self.assertEqual([x["id"] for x in agy_pool.order_candidates([a, b, c], "single", pool=pool)], ["b"])
+        pool["active_account_id"] = "gone"
+        self.assertEqual([x["id"] for x in agy_pool.order_candidates([a, b, c], "single", pool=pool)], ["a"])
+        self.assertEqual(agy_pool.order_candidates([], "single", pool=pool), [])
+
+    def test_single_strategy_passes_pinned_account_error_through(self):
+        self.save_accounts([account("a"), account("b"), account("c")], active="b")
+        self.use_single_strategy()
+        quota = json.dumps({"error": {"code": 429, "message": "Resource has been exhausted (e.g. check quota).",
+                                      "status": "RESOURCE_EXHAUSTED"}}).encode()
+        capacity = json.dumps({"error": {"code": 503, "message": "No capacity available for model x on the server",
+                                         "status": "UNAVAILABLE"}}).encode()
+        scenario = Scenario({
+            "token-a": [(200, b"wrong-a", {})],
+            "token-b": [(429, quota, {}), (503, capacity, {})],
+            "token-c": [(200, b"wrong-c", {})],
+        })
+        proxy = self.start_proxy(scenario)
+        self.assertEqual(self.request(proxy, "/v1internal:streamGenerateContent")[:2], (429, quota))
+        self.assertEqual(self.request(proxy, "/v1internal:streamGenerateContent")[:2], (503, capacity))
+        self.assertEqual([call[0] for call in scenario.calls], ["token-b", "token-b"])
+        self.assertEqual(agy_pool.load_pool()["active_account_id"], "b")
+
+    def test_single_strategy_retries_transport_errors_on_the_same_account(self):
+        self.save_accounts([account("a"), account("b")], active="b")
+        self.use_single_strategy()
+        scenario = Scenario({"token-a": [(200, b"wrong-a", {})], "token-b": [(200, b"from-b", {})]})
+        proxy = self.start_proxy(scenario)
+        real_urlopen = agy_pool.urllib.request.urlopen
+        failures = []
+
+        def flaky(req, *args, **kwargs):
+            if "GenerateContent" in req.full_url and len(failures) < agy_pool.SINGLE_TRANSPORT_RETRIES:
+                failures.append(req.get_header("Authorization"))
+                raise urllib.error.URLError(ssl.SSLError("UNEXPECTED_EOF_WHILE_READING"))
+            return real_urlopen(req, *args, **kwargs)
+
+        with mock.patch.object(agy_pool.urllib.request, "urlopen", flaky):
+            status, body, _ = self.request(proxy, "/v1internal:streamGenerateContent")
+        self.assertEqual((status, body), (200, b"from-b"))
+        self.assertEqual(failures, ["Bearer token-b"] * agy_pool.SINGLE_TRANSPORT_RETRIES)
+        self.assertEqual([call[0] for call in scenario.calls], ["token-b"])
+
+    def test_single_strategy_keeps_active_account_on_other_successes(self):
+        a = account("a")
+        a["rate_limited_until"] = time.time() + 600
+        self.save_accounts([a, account("b")], active="a")
+        self.use_single_strategy()
+        proxy = self.start_proxy(Scenario({"token-b": [(200, b"ok-b", {})]}))
+        self.assertEqual(self.request(proxy, "/v1internal:loadCodeAssist")[:2], (200, b"ok-b"))
+        self.assertEqual(agy_pool.load_pool()["active_account_id"], "a")
+
+    def test_config_accepts_single_strategy(self):
+        self.save_accounts([account("a")])
+        agy_pool.manage_config("strategy", "single")
+        self.assertEqual(agy_pool.load_pool()["strategy"], "single")
+
     def test_generic_400_does_not_failover(self):
         self.save_accounts([account("a"), account("b")])
         bad_req = json.dumps({

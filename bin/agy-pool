@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -199,6 +199,7 @@ _MODEL_UNAVAILABLE = {}
 _MODEL_UNAVAILABLE_LOCK = threading.Lock()
 ACCOUNT_MODELS_TTL = 1800
 TRANSIENT_404_RETRIES = 2
+SINGLE_TRANSPORT_RETRIES = 2
 CAPACITY_COOLDOWN = 60
 _ACCOUNT_MODELS = {}
 _MODEL_MAX_OUTPUT = {}
@@ -393,7 +394,7 @@ def ensure_dirs():
 def _empty_pool():
     return {
         "version": 1,
-        "strategy": "max_quota",  # max_quota | round_robin
+        "strategy": "max_quota",  # max_quota | least_used | round_robin | single
         "active_account_id": None,
         "accounts": [],
         "top_interval": 2.0
@@ -3009,8 +3010,8 @@ def manage_config(key=None, value=None):
             print(f"strategy: {pool.get('strategy', 'max_quota')}")
             return
         val = value.strip().lower()
-        if val not in ("max_quota", "round_robin", "least_used"):
-            print(f"{CLR_RED}[Error] Invalid strategy '{value}'. Allowed: max_quota, round_robin, least_used{CLR_RESET}")
+        if val not in ("max_quota", "round_robin", "least_used", "single"):
+            print(f"{CLR_RED}[Error] Invalid strategy '{value}'. Allowed: max_quota, round_robin, least_used, single{CLR_RESET}")
             sys.exit(1)
         def update(p):
             p["strategy"] = val
@@ -3568,6 +3569,7 @@ def order_candidates(candidates, strategy="max_quota", pool=None, now=None, in_f
       - least_used: Lowest generation count (Hits), breaking ties by reset-aware capacity pace,
         raw quota floor, then account ID.
       - round_robin: Sequential rotation starting after round_robin_last_account_id, wrapping around.
+      - single: Only the active account, whatever its state; no rotation and no failover.
 
     Depleted, cooldown, and restricted tiers follow behind in stable fallback order.
     """
@@ -3575,6 +3577,10 @@ def order_candidates(candidates, strategy="max_quota", pool=None, now=None, in_f
         now = time.time()
     if pool is None:
         pool = {}
+    if strategy == "single":
+        active_id = pool.get("active_account_id")
+        pinned = next((a for a in candidates if a.get("id") == active_id), candidates[0] if candidates else None)
+        return [pinned] if pinned else []
     if in_flight_counts is None:
         in_flight_counts = get_all_in_flight_counts()
 
@@ -4691,7 +4697,7 @@ def run_top(interval=None, show_email=None, once=False):
                         break
                     elif ch in ('s', 'S'):
                         current_strat = pool.get("strategy", "max_quota")
-                        order = ["max_quota", "least_used", "round_robin"]
+                        order = ["max_quota", "least_used", "round_robin", "single"]
                         next_strat = order[(order.index(current_strat) + 1) % len(order)] if current_strat in order else "max_quota"
                         def update(p):
                             p["strategy"] = next_strat
@@ -4879,8 +4885,8 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                 stored.pop("rate_limited_until", None)
             active_id = pool.get("active_account_id")
             active = next((a for a in pool.get("accounts", []) if a.get("id") == active_id), None)
-            if not active_id or (active and active.get("rate_limited_until", 0) > time.time() and
-                                 stored.get("id") != active.get("id")):
+            if not active_id or (pool.get("strategy") != "single" and active and
+                                 active.get("rate_limited_until", 0) > time.time() and stored.get("id") != active.get("id")):
                 pool["active_account_id"] = stored["id"]
         pool_transaction(update)
 
@@ -5040,6 +5046,9 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
             fallback_req = build_fallback_request(body, fallback)
         forced_fallback = set()
         transient_404s = 0
+        single = is_generation and strategy == "single"
+        single_transport_retries = 0
+        last_http = None
 
         pending = list(candidates)
         while pending:
@@ -5104,6 +5113,7 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                     pass
                 finally:
                     e.close()
+                last_http = (e.code, e.headers, err_body)
                 gen_404 = e.code == 404 and request_model is not None
                 error_note = f": {_error_snippet(err_body)}" if gen_404 else ""
                 sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [PROXY ERROR] {self.command} {path.split('/')[-1]} -> {display_account_name(acc)} HTTP {e.code}{model_note}{error_note}\n")
@@ -5177,6 +5187,12 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                 last_error = e
                 if _is_uncommitted_transport_error(e):
                     self._record_transport_error(acc)
+                    if single and single_transport_retries < SINGLE_TRANSPORT_RETRIES:
+                        single_transport_retries += 1
+                        pending.insert(0, acc)
+                        sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [SINGLE] Account {display_account_name(acc)} failed with uncommitted transport error: {e}. Retrying on the same account ({single_transport_retries}/{SINGLE_TRANSPORT_RETRIES})...\n")
+                        sys.stderr.flush()
+                        continue
                     sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [FAILOVER] Account {display_account_name(acc)} failed with uncommitted transport error: {e}. Auto-switching to next account...\n")
                     sys.stderr.flush()
                     continue
@@ -5193,6 +5209,14 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                     pass
                 return
 
+
+        # Single-account mode hands the pinned account's own error to the client
+        if single and last_http is not None:
+            try:
+                self._send_buffered(*last_http)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
 
         # If all candidates exhausted
         sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [ALL EXHAUSTED] {self.command} {path.split('/')[-1]} failed across all accounts: {last_error}\n")
