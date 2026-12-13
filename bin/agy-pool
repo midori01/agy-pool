@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -4879,14 +4879,20 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                 stored["gen_count"] = stored.get("gen_count", 0) + 1
                 stored["last_used_at"] = now_ts
                 record_generation_telemetry(pool, stored.get("id"), now=now_ts)
-            if stored.get("status") in ("validation_required", "auth_error") or stored.get("rate_limited_until", 0) > 0:
+            # Metadata calls such as fetchUserInfo still succeed on an account awaiting verification,
+            # so only a generation proves a restriction has been lifted
+            if is_generation and (stored.get("status") in ("validation_required", "auth_error") or
+                                  stored.get("rate_limited_until", 0) > 0):
                 stored.pop("status", None)
                 stored.pop("validation_url", None)
                 stored.pop("rate_limited_until", None)
             active_id = pool.get("active_account_id")
             active = next((a for a in pool.get("accounts", []) if a.get("id") == active_id), None)
-            if not active_id or (pool.get("strategy") != "single" and active and
-                                 active.get("rate_limited_until", 0) > time.time() and stored.get("id") != active.get("id")):
+            active_blocked = active and (active.get("rate_limited_until", 0) > time.time() or
+                                         active.get("status") in ("validation_required", "auth_error"))
+            usable = stored.get("status") not in ("validation_required", "auth_error")
+            if not active_id or (pool.get("strategy") != "single" and active_blocked and usable and
+                                 stored.get("id") != active.get("id")):
                 pool["active_account_id"] = stored["id"]
         pool_transaction(update)
 

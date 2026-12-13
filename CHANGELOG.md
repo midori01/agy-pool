@@ -5,6 +5,14 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-14
+
+### Fixed
+- **Verification-Required Account Kept Receiving Requests**:
+  - An account awaiting Google verification still answers metadata calls such as `fetchUserInfo` with HTTP 200. Every such success cleared its `validation_required` / `auth_error` status, so the account returned to the front of the rotation and, as the active account, kept receiving requests that failed again. Only a successful generation now lifts the restriction.
+  - When the active account is restricted (verification or auth error) rather than only rate limited, the next account that serves a request successfully is promoted to active.
+  - Added a unit test for a restriction surviving a metadata success while generations stay on the healthy account (160/160 passing).
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

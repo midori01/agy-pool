@@ -539,6 +539,24 @@ class AgyPoolTest(unittest.TestCase):
         self.assertEqual(acc_a.get("validation_url"), "https://accounts.google.com/signin/continue?foo=bar")
         self.assertEqual(acc_a.get("last_quota", {}).get("remaining_fraction"), 0.0)
 
+    def test_validation_required_survives_metadata_success(self):
+        self.save_accounts([account("a"), account("b")])
+        val_body = b'{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED"}}'
+        scenario = Scenario({
+            "token-a": [(403, val_body, {}), (200, b"user-info", {})],
+            "token-b": [(200, b"gen-1", {}), (200, b"gen-2", {})],
+        })
+        proxy = self.start_proxy(scenario)
+        self.assertEqual(self.request(proxy, "/v1internal:streamGenerateContent")[0:2], (200, b"gen-1"))
+        pool = agy_pool.load_pool()
+        self.assertEqual(pool["active_account_id"], "b")
+        # A metadata call that still works on the restricted account must not lift the restriction
+        agy_pool.SmartProxyHandler._record_success(None, next(a for a in pool["accounts"] if a["id"] == "a"))
+        self.assertEqual(self.request(proxy, "/v1internal:streamGenerateContent")[0:2], (200, b"gen-2"))
+        pool = agy_pool.load_pool()
+        self.assertEqual(next(a for a in pool["accounts"] if a["id"] == "a").get("status"), "validation_required")
+        self.assertEqual(pool["active_account_id"], "b")
+
     def test_location_error_predicates(self):
         self.assertTrue(agy_pool._is_location_error(400, b'{"error":{"message":"User location is not supported for the API use."}}'))
         self.assertTrue(agy_pool._is_location_error(400, b'{"error":{"status":"FAILED_PRECONDITION","message":"location is not supported"}}'))
