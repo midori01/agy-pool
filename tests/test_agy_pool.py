@@ -682,6 +682,81 @@ class AgyPoolTest(unittest.TestCase):
         agy_pool.manage_config("strategy", "single")
         self.assertEqual(agy_pool.load_pool()["strategy"], "single")
 
+    def test_sub_only_config_round_trip_and_promotion(self):
+        free = account("a")
+        free["last_quota"]["plan"] = "free"
+        self.save_accounts([free, account("b")])
+        agy_pool.manage_config("strategy", "sub_only")
+        pool = agy_pool.load_pool()
+        self.assertEqual(pool["strategy"], "sub_only")
+        self.assertEqual(pool["active_account_id"], "b")
+        self.assertFalse(agy_pool.switch_account("1", silent=True))
+        backup = os.path.join(self.temp.name, "backup.json")
+        agy_pool.export_pool(backup)
+        self.save_accounts([])
+        agy_pool.import_pool(backup, replace=True)
+        self.assertEqual(agy_pool.load_pool()["strategy"], "sub_only")
+
+    def test_sub_only_uses_max_quota_order_for_non_free_accounts(self):
+        free, paid, unknown, depleted, cooling, restricted = map(account, "abcdef")
+        free["last_quota"]["plan"] = "free"
+        paid["last_quota"]["plan"] = "pro"
+        unknown.pop("last_quota")
+        depleted["last_quota"]["gemini_5h"] = {"fraction": 0.0}
+        cooling["rate_limited_until"] = 2000
+        restricted["status"] = "auth_error"
+        others = [restricted, cooling, depleted, paid, unknown]
+        counts = {"b": 1}
+        expected = agy_pool.order_candidates(others, "max_quota", now=1000, in_flight_counts=counts)
+        ordered = agy_pool.order_candidates([free] + others, "sub_only", now=1000, in_flight_counts=counts)
+        self.assertEqual(ordered, expected)
+        self.assertIn(unknown, ordered)
+        self.assertIn(free, agy_pool.order_candidates([free], "max_quota"))
+
+    def test_sub_only_exhausts_fallback_tiers_without_using_free(self):
+        free, cooling, restricted = map(account, "abc")
+        free["last_quota"]["plan"] = "free"
+        cooling["rate_limited_until"] = time.time() + 600
+        restricted["status"] = "validation_required"
+        self.save_accounts([free, restricted, cooling])
+        agy_pool.manage_config("strategy", "sub_only")
+        scenario = Scenario({"token-b": [(503, b"busy", {})], "token-c": [(503, b"busy", {})]})
+        proxy = self.start_proxy(scenario)
+        status, body, _ = self.request(proxy, "/v1internal:streamGenerateContent")
+        self.assertEqual(status, 503)
+        self.assertIn(b"sub_only", body)
+        self.assertEqual([call[0] for call in scenario.calls], ["token-b", "token-c"])
+
+    def test_sub_only_rechecks_plan_after_quota_refresh(self):
+        self.save_accounts([account("a")])
+        agy_pool.manage_config("strategy", "sub_only")
+
+        def mark_free(acc):
+            agy_pool._persist_account_fields(dict(acc, last_quota={"plan": "free"}), ("last_quota",))
+
+        self.refresh_mock.side_effect = mark_free
+        scenario = Scenario({})
+        proxy = self.start_proxy(scenario)
+        status, body, _ = self.request(proxy, "/v1internal:streamGenerateContent")
+        self.assertEqual(status, 503)
+        self.assertIn(b"sub_only", body)
+        self.assertEqual(scenario.calls, [])
+        self.assertIsNone(agy_pool.load_pool()["active_account_id"])
+
+    def test_sub_only_license_error_and_runway(self):
+        self.save_accounts([account("a"), account("b")])
+        agy_pool.manage_config("strategy", "sub_only")
+        scenario = Scenario({"token-a": [(403, b"Requires a valid license", {})], "token-b": [(200, b"ok", {})]})
+        proxy = self.start_proxy(scenario)
+        self.assertEqual(self.request(proxy, "/v1internal:streamGenerateContent")[:2], (200, b"ok"))
+        pool = agy_pool.load_pool()
+        self.assertEqual(pool["accounts"][0]["last_quota"]["plan"], "free")
+        self.assertEqual(pool["active_account_id"], "b")
+        self.assertEqual(agy_pool.simulate_quota_runway(pool)["total_accounts"], 1)
+        frame = agy_pool.render_top_frame(pool, term_size=(80, 24))
+        self.assertIn("skipped (free)", frame)
+        self.assertIn("Strat: sub_only", frame)
+
     def test_generic_400_does_not_failover(self):
         self.save_accounts([account("a"), account("b")])
         bad_req = json.dumps({
