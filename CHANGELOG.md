@@ -5,6 +5,13 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-19
+
+### Fixed
+- **Unscannable QR Code in `agy-pool verify`**:
+  - The encoder placed both copies of the 15-bit format information (error correction level and mask) transposed, swapping rows and columns around the finder patterns, and the second copy overwrote the fixed dark module. Scanners read the format information first, so no code from v1.3.0 could be decoded. Both copies now follow ISO/IEC 18004, and the mask is chosen with the correct format bits in place.
+  - Encoder output was checked module-for-module against a reference encoder for 119 payloads (versions 1–25) with no differences. The format-info test now reads the standard positions, and a new test pins the full matrix for a fixed payload to the reference encoder's output.
+
 ## [1.3.0] - 2026-12-19
 
 ### Added

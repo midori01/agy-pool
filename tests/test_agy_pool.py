@@ -1097,16 +1097,17 @@ class AgyPoolTest(unittest.TestCase):
         fmt2 = 0
         for i in range(15):
             if i < 6:
-                b1 = grid[8][i]
+                b1 = grid[i][8]
             elif i < 8:
-                b1 = grid[8][i + 1]
+                b1 = grid[i + 1][8]
             elif i == 8:
-                b1 = grid[7][8]
+                b1 = grid[8][7]
             else:
-                b1 = grid[14 - i][8]
+                b1 = grid[8][14 - i]
             fmt1 |= (1 if b1 else 0) << i
-            b2 = grid[size - 1 - i][8] if i < 8 else grid[8][size - 15 + i]
+            b2 = grid[8][size - 1 - i] if i < 8 else grid[size - 15 + i][8]
             fmt2 |= (1 if b2 else 0) << i
+        self.assertTrue(grid[size - 8][8])  # dark module
         self.assertEqual(fmt1, fmt2)
         raw_fmt = fmt1 ^ 0x5412
         self.assertEqual(agy_pool._qr_bch(raw_fmt >> 10, 10, 0x537), raw_fmt)
@@ -1128,6 +1129,34 @@ class AgyPoolTest(unittest.TestCase):
         for line in colored.splitlines():
             self.assertTrue(line.startswith("\033[107;30m"))
             self.assertTrue(line.endswith("\033[0m"))
+
+    def test_qr_encode_matrix_matches_reference_encoder(self):
+        # "hello" in byte mode, version 1-L, mask 7, as produced by a reference QR encoder
+        expected = [
+            "111111100101101111111",
+            "100000101101001000001",
+            "101110101100101011101",
+            "101110100101001011101",
+            "101110101000101011101",
+            "100000101001101000001",
+            "111111101010101111111",
+            "000000001111100000000",
+            "110100110110001110110",
+            "011111011100001000011",
+            "001101111010110001101",
+            "000101001001000001011",
+            "000010110110101010000",
+            "000000001111000110101",
+            "111111101110010101110",
+            "100000100111110110000",
+            "101110100101001110001",
+            "101110101011000101111",
+            "101110100110100010101",
+            "100000101110011000000",
+            "111111101011100101010",
+        ]
+        grid = agy_pool._qr_encode_matrix("hello")
+        self.assertEqual(["".join("1" if x else "0" for x in row) for row in grid], expected)
 
     def test_rotate_log_if_needed_threshold(self):
         log_path = os.path.join(self.temp.name, "test.log")

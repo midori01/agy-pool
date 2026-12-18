@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -2952,20 +2952,20 @@ def _qr_encode_matrix(text):
         fbits = _qr_format_bits(mask)
         for i in range(15):
             dark = bool((fbits >> i) & 1)
-            # Copy 1 (top-left)
+            # Copy 1 (top-left): bits 0-7 down column 8, bits 8-14 leftward along row 8
             if i < 6:
-                grid[8][i] = dark
+                grid[i][8] = dark
             elif i < 8:
-                grid[8][i + 1] = dark
+                grid[i + 1][8] = dark
             elif i == 8:
-                grid[7][8] = dark
+                grid[8][7] = dark
             else:
-                grid[14 - i][8] = dark
-            # Copy 2 (top-right and bottom-left)
+                grid[8][14 - i] = dark
+            # Copy 2: bits 0-7 along row 8 from the right edge, bits 8-14 down column 8 at the bottom-left
             if i < 8:
-                grid[size - 1 - i][8] = dark
+                grid[8][size - 1 - i] = dark
             else:
-                grid[8][size - 15 + i] = dark
+                grid[size - 15 + i][8] = dark
 
     best_grid = None
     best_score = None
