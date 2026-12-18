@@ -5,6 +5,13 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-19
+
+### Added
+- **Terminal QR Code for `agy-pool verify`**:
+  - Added a zero-dependency pure-Python QR Code Model 2 encoder (Byte mode, Error Correction Level L, Versions 1–40, ISO penalty mask selection).
+  - `agy-pool verify` now prints a scannable half-block QR code right below the verification URL so you can easily complete verification on another device.
+
 ## [1.2.0] - 2026-12-16
 
 ### Added

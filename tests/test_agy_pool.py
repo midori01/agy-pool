@@ -1065,6 +1065,70 @@ class AgyPoolTest(unittest.TestCase):
             pool = agy_pool.load_pool()
             self.assertIsNone(pool["accounts"][0].get("status"))
 
+    def test_do_verify_prints_url_and_qr(self):
+        acc = account("a")
+        acc["status"] = "validation_required"
+        acc["validation_url"] = "https://accounts.google.com/verify-qr-test"
+        self.save_accounts([acc])
+
+        out = io.StringIO()
+        with mock.patch.object(agy_pool, "query_quota", lambda _: None), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("sys.stdin.isatty", return_value=False), \
+             contextlib.redirect_stdout(out):
+            res = agy_pool.do_verify("a")
+
+        self.assertTrue(res)
+        printed = out.getvalue()
+        self.assertIn("https://accounts.google.com/verify-qr-test", printed)
+        self.assertIn("Scan to verify on another device:", printed)
+        # Ensure QR half-blocks were rendered
+        self.assertTrue(any(ch in printed for ch in ("█", "▀", "▄")))
+
+    def test_render_qr_terminal_structure_and_format(self):
+        url = "https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https://example.com"
+        grid = agy_pool._qr_encode_matrix(url)
+        size = len(grid)
+        self.assertEqual((size - 17) % 4, 0)
+        version = (size - 17) // 4
+
+        # Verify both format info copies match and pass BCH check
+        fmt1 = 0
+        fmt2 = 0
+        for i in range(15):
+            if i < 6:
+                b1 = grid[8][i]
+            elif i < 8:
+                b1 = grid[8][i + 1]
+            elif i == 8:
+                b1 = grid[7][8]
+            else:
+                b1 = grid[14 - i][8]
+            fmt1 |= (1 if b1 else 0) << i
+            b2 = grid[size - 1 - i][8] if i < 8 else grid[8][size - 15 + i]
+            fmt2 |= (1 if b2 else 0) << i
+        self.assertEqual(fmt1, fmt2)
+        raw_fmt = fmt1 ^ 0x5412
+        self.assertEqual(agy_pool._qr_bch(raw_fmt >> 10, 10, 0x537), raw_fmt)
+        self.assertEqual((raw_fmt >> 13) & 0x3, 0b01)  # EC Level L
+        if version >= 7:
+            vb1 = vb2 = 0
+            for i in range(18):
+                r, c = i // 3, size - 11 + (i % 3)
+                vb1 |= (1 if grid[r][c] else 0) << i
+                vb2 |= (1 if grid[c][r] else 0) << i
+            self.assertEqual(vb1, vb2)
+            self.assertEqual(vb1 >> 12, version)
+
+        plain = agy_pool.render_qr_terminal(url, quiet=2, use_color=False)
+        for line in plain.splitlines():
+            self.assertEqual(len(line), size + 4)
+
+        colored = agy_pool.render_qr_terminal(url, quiet=2, use_color=True)
+        for line in colored.splitlines():
+            self.assertTrue(line.startswith("\033[107;30m"))
+            self.assertTrue(line.endswith("\033[0m"))
+
     def test_rotate_log_if_needed_threshold(self):
         log_path = os.path.join(self.temp.name, "test.log")
         with open(log_path, "wb") as f:

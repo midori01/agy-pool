@@ -1,6 +1,6 @@
 # agy-pool: Antigravity Multi-Account Quota Pool & Intelligent Load Balancer Suite
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.3.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20macOS-green.svg)](#)
 [![Python: 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](#)
@@ -66,7 +66,7 @@ The installer validates Python 3, sets up symlinks (`agy-pool`, `agy-raw`), conf
 | `agy-pool login` | Authenticate and add a new Google account via system browser |
 | `agy-pool switch auto` | Designate the account with highest available quota as active |
 | `agy-pool switch <ID>` | Manually switch active account (e.g. `agy-pool switch 2`) |
-| `agy-pool verify [ID]` | Open Cloud Code security challenge verification flow in browser |
+| `agy-pool verify [ID]` | Print security verification URL and scannable terminal QR code, and open in browser |
 | `agy-pool rename <ID> [name]` | Set, update, or clear a friendly display name/alias for an account |
 | `agy-pool move <ID> <pos>` | Move account to position (`1..N`, `top`, `bottom`, `up`, `down`) (`mv`) |
 | `agy-pool swap <A> <B>` | Swap positions of two accounts in the pool |

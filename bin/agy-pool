@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -2584,6 +2584,454 @@ def switch_account(target=None, silent=False):
 
 
 
+# ----------------- Terminal QR Code Encoder (Zero-Dependency) -----------------
+# ISO/IEC 18004 Model 2, Byte mode, Error Correction Level L, Versions 1..40.
+# Tuple format: (ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw)
+_QR_EC_L = (
+    None,
+    (7, 1, 19, 0, 0),      # V1
+    (10, 1, 34, 0, 0),     # V2
+    (15, 1, 55, 0, 0),     # V3
+    (20, 1, 80, 0, 0),     # V4
+    (26, 1, 108, 0, 0),    # V5
+    (18, 2, 68, 0, 0),     # V6
+    (20, 2, 78, 0, 0),     # V7
+    (24, 2, 97, 0, 0),     # V8
+    (30, 2, 116, 0, 0),    # V9
+    (18, 2, 68, 2, 69),    # V10
+    (20, 4, 81, 0, 0),     # V11
+    (24, 2, 92, 2, 93),    # V12
+    (26, 4, 107, 0, 0),    # V13
+    (30, 3, 115, 1, 116),  # V14
+    (22, 5, 87, 1, 88),    # V15
+    (24, 5, 98, 1, 99),    # V16
+    (28, 1, 107, 5, 108),  # V17
+    (30, 5, 120, 1, 121),  # V18
+    (28, 3, 113, 4, 114),  # V19
+    (28, 3, 107, 5, 108),  # V20
+    (28, 4, 116, 4, 117),  # V21
+    (28, 2, 111, 7, 112),  # V22
+    (30, 4, 121, 5, 122),  # V23
+    (30, 6, 117, 4, 118),  # V24
+    (26, 8, 106, 4, 107),  # V25
+    (28, 10, 114, 2, 115), # V26
+    (30, 8, 122, 4, 123),  # V27
+    (30, 3, 117, 10, 118), # V28
+    (30, 7, 116, 7, 117),  # V29
+    (30, 5, 115, 10, 116), # V30
+    (30, 13, 115, 3, 116), # V31
+    (30, 17, 115, 0, 0),   # V32
+    (30, 17, 115, 1, 116), # V33
+    (30, 13, 115, 6, 116), # V34
+    (30, 12, 121, 7, 122), # V35
+    (30, 6, 121, 14, 122), # V36
+    (30, 17, 122, 4, 123), # V37
+    (30, 4, 122, 18, 123), # V38
+    (30, 20, 117, 4, 118), # V39
+    (30, 19, 118, 6, 119), # V40
+)
+
+
+def _qr_gf_tables():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x <<= 1
+        if x & 0x100:
+            x ^= 0x11D
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    return exp, log
+
+
+_QR_GF_EXP, _QR_GF_LOG = _qr_gf_tables()
+
+
+def _qr_gf_mul(a, b):
+    if a == 0 or b == 0:
+        return 0
+    return _QR_GF_EXP[_QR_GF_LOG[a] + _QR_GF_LOG[b]]
+
+
+def _qr_rs_encode(data, ec_len):
+    gen = [1]
+    for i in range(ec_len):
+        nxt = [0] * (len(gen) + 1)
+        factor = _QR_GF_EXP[i]
+        for j, coef in enumerate(gen):
+            nxt[j] ^= coef
+            nxt[j + 1] ^= _qr_gf_mul(coef, factor)
+        gen = nxt
+    rem = [0] * ec_len
+    for b in data:
+        factor = b ^ rem[0]
+        rem = rem[1:] + [0]
+        if factor:
+            for j in range(ec_len):
+                rem[j] ^= _qr_gf_mul(gen[j + 1], factor)
+    return rem
+
+
+def _qr_align_coords(version):
+    if version == 1:
+        return []
+    size = 17 + 4 * version
+    num = version // 7 + 2
+    step = 26 if version == 32 else ((version * 4 + num * 2 + 1) // (2 * num - 2)) * 2
+    coords = [6]
+    pos = size - 7
+    while len(coords) < num:
+        coords.insert(1, pos)
+        pos -= step
+    return coords
+
+
+def _qr_bch(val, data_bits, gen_poly):
+    d = val << data_bits
+    top = gen_poly.bit_length() - 1
+    while d.bit_length() - 1 >= top:
+        d ^= gen_poly << (d.bit_length() - 1 - top)
+    return (val << data_bits) | d
+
+
+def _qr_format_bits(mask):
+    # Error correction level L = 0b01
+    return _qr_bch((0b01 << 3) | mask, 10, 0x537) ^ 0x5412
+
+
+def _qr_version_bits(version):
+    return _qr_bch(version, 12, 0x1F25)
+
+
+def _qr_mask_cond(mask, r, c):
+    if mask == 0:
+        return (r + c) % 2 == 0
+    if mask == 1:
+        return r % 2 == 0
+    if mask == 2:
+        return c % 3 == 0
+    if mask == 3:
+        return (r + c) % 3 == 0
+    if mask == 4:
+        return (r // 2 + c // 3) % 2 == 0
+    if mask == 5:
+        return (r * c) % 2 + (r * c) % 3 == 0
+    if mask == 6:
+        return ((r * c) % 2 + (r * c) % 3) % 2 == 0
+    return ((r + c) % 2 + (r * c) % 3) % 2 == 0
+
+
+def _qr_penalty(grid):
+    size = len(grid)
+    score = 0
+
+    # N1: runs of 5+ identical modules in rows and columns
+    for r in range(size):
+        row = grid[r]
+        run_color = row[0]
+        run_len = 1
+        for c in range(1, size):
+            if row[c] == run_color:
+                run_len += 1
+            else:
+                if run_len >= 5:
+                    score += run_len - 2
+                run_color = row[c]
+                run_len = 1
+        if run_len >= 5:
+            score += run_len - 2
+
+    for c in range(size):
+        run_color = grid[0][c]
+        run_len = 1
+        for r in range(1, size):
+            if grid[r][c] == run_color:
+                run_len += 1
+            else:
+                if run_len >= 5:
+                    score += run_len - 2
+                run_color = grid[r][c]
+                run_len = 1
+        if run_len >= 5:
+            score += run_len - 2
+
+    # N2: 2x2 blocks of identical modules
+    for r in range(size - 1):
+        row0 = grid[r]
+        row1 = grid[r + 1]
+        for c in range(size - 1):
+            v = row0[c]
+            if v == row0[c + 1] and v == row1[c] and v == row1[c + 1]:
+                score += 3
+
+    # N3: finder-like 1:1:3:1:1 patterns preceded or followed by 4 light modules
+    pat1 = (True, False, True, True, True, False, True, False, False, False, False)
+    pat2 = (False, False, False, False, True, False, True, True, True, False, True)
+    for r in range(size):
+        row = grid[r]
+        for c in range(size - 10):
+            seg = tuple(row[c:c + 11])
+            if seg == pat1 or seg == pat2:
+                score += 40
+    for c in range(size):
+        col = [grid[r][c] for r in range(size)]
+        for r in range(size - 10):
+            seg = tuple(col[r:r + 11])
+            if seg == pat1 or seg == pat2:
+                score += 40
+
+    # N4: dark module ratio deviation from 50%
+    dark = sum(sum(1 for v in row if v) for row in grid)
+    total = size * size
+    pct = (dark * 100) // total
+    prev5 = (pct // 5) * 5
+    next5 = prev5 + 5
+    score += min(abs(prev5 - 50), abs(next5 - 50)) * 2
+    return score
+
+
+def _qr_encode_matrix(text):
+    """Encode a UTF-8 string into a QR Code Model 2 boolean matrix (True = dark)."""
+    raw = text.encode("utf-8")
+    version = None
+    for v in range(1, 41):
+        _, g1, d1, g2, d2 = _QR_EC_L[v]
+        data_cw = g1 * d1 + g2 * d2
+        cc_bits = 8 if v <= 9 else 16
+        if 4 + cc_bits + len(raw) * 8 <= data_cw * 8:
+            version = v
+            break
+    if version is None:
+        raise ValueError("Payload exceeds QR Code capacity")
+
+    ec_len, g1, d1, g2, d2 = _QR_EC_L[version]
+    total_data_cw = g1 * d1 + g2 * d2
+    cc_bits = 8 if version <= 9 else 16
+
+    bits = []
+
+    def push(val, width):
+        for i in range(width - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push(0b0100, 4)  # Byte mode
+    push(len(raw), cc_bits)
+    for b in raw:
+        push(b, 8)
+
+    cap_bits = total_data_cw * 8
+    push(0, min(4, cap_bits - len(bits)))
+    while len(bits) % 8 != 0:
+        bits.append(0)
+
+    data_bytes = []
+    for i in range(0, len(bits), 8):
+        val = 0
+        for j in range(8):
+            val = (val << 1) | bits[i + j]
+        data_bytes.append(val)
+
+    pad_idx = 0
+    while len(data_bytes) < total_data_cw:
+        data_bytes.append(0xEC if pad_idx % 2 == 0 else 0x11)
+        pad_idx += 1
+
+    # Split into RS blocks and compute EC bytes
+    data_blocks = []
+    ec_blocks = []
+    off = 0
+    for _ in range(g1):
+        blk = data_bytes[off:off + d1]
+        data_blocks.append(blk)
+        ec_blocks.append(_qr_rs_encode(blk, ec_len))
+        off += d1
+    for _ in range(g2):
+        blk = data_bytes[off:off + d2]
+        data_blocks.append(blk)
+        ec_blocks.append(_qr_rs_encode(blk, ec_len))
+        off += d2
+
+    stream = []
+    max_data = max(len(b) for b in data_blocks)
+    for i in range(max_data):
+        for blk in data_blocks:
+            if i < len(blk):
+                stream.append(blk[i])
+    for i in range(ec_len):
+        for blk in ec_blocks:
+            stream.append(blk[i])
+
+    stream_bits = []
+    for b in stream:
+        for i in range(7, -1, -1):
+            stream_bits.append((b >> i) & 1)
+
+    size = 17 + 4 * version
+    base = [[False] * size for _ in range(size)]
+    reserved = [[False] * size for _ in range(size)]
+
+    def set_fn(r, c, dark):
+        base[r][c] = dark
+        reserved[r][c] = True
+
+    # Finder patterns + separators
+    for r0, c0 in ((0, 0), (0, size - 7), (size - 7, 0)):
+        for dr in range(-1, 8):
+            for dc in range(-1, 8):
+                r, c = r0 + dr, c0 + dc
+                if 0 <= r < size and 0 <= c < size:
+                    in_outer = 0 <= dr <= 6 and 0 <= dc <= 6
+                    dark = in_outer and (
+                        dr in (0, 6) or dc in (0, 6) or (2 <= dr <= 4 and 2 <= dc <= 4)
+                    )
+                    set_fn(r, c, dark)
+
+    # Alignment patterns
+    coords = _qr_align_coords(version)
+    for ar in coords:
+        for ac in coords:
+            if reserved[ar][ac]:
+                continue
+            for dr in range(-2, 3):
+                for dc in range(-2, 3):
+                    dark = max(abs(dr), abs(dc)) in (0, 2)
+                    set_fn(ar + dr, ac + dc, dark)
+
+    # Timing patterns
+    for i in range(8, size - 8):
+        if not reserved[6][i]:
+            set_fn(6, i, i % 2 == 0)
+        if not reserved[i][6]:
+            set_fn(i, 6, i % 2 == 0)
+
+    # Dark module
+    set_fn(4 * version + 9, 8, True)
+
+    # Reserve format info areas
+    for i in range(9):
+        if i != 6:
+            reserved[8][i] = True
+            reserved[i][8] = True
+    for i in range(8):
+        reserved[8][size - 1 - i] = True
+        reserved[size - 1 - i][8] = True
+
+    # Version info for V >= 7
+    if version >= 7:
+        vbits = _qr_version_bits(version)
+        for i in range(18):
+            dark = bool((vbits >> i) & 1)
+            r = i // 3
+            c = size - 11 + (i % 3)
+            set_fn(r, c, dark)
+            set_fn(c, r, dark)
+
+    # Place data bits in upward/downward two-column zigzag
+    bit_idx = 0
+    total_bits = len(stream_bits)
+    c = size - 1
+    upward = True
+    while c > 0:
+        if c == 6:
+            c -= 1
+        rows = range(size - 1, -1, -1) if upward else range(size)
+        for r in rows:
+            for dc in (0, -1):
+                cc = c + dc
+                if not reserved[r][cc]:
+                    dark = bool(stream_bits[bit_idx]) if bit_idx < total_bits else False
+                    base[r][cc] = dark
+                    bit_idx += 1
+        c -= 2
+        upward = not upward
+
+    def apply_format(grid, mask):
+        fbits = _qr_format_bits(mask)
+        for i in range(15):
+            dark = bool((fbits >> i) & 1)
+            # Copy 1 (top-left)
+            if i < 6:
+                grid[8][i] = dark
+            elif i < 8:
+                grid[8][i + 1] = dark
+            elif i == 8:
+                grid[7][8] = dark
+            else:
+                grid[14 - i][8] = dark
+            # Copy 2 (top-right and bottom-left)
+            if i < 8:
+                grid[size - 1 - i][8] = dark
+            else:
+                grid[8][size - 15 + i] = dark
+
+    best_grid = None
+    best_score = None
+    for mask in range(8):
+        cand = [row[:] for row in base]
+        for r in range(size):
+            for c in range(size):
+                if not reserved[r][c] and _qr_mask_cond(mask, r, c):
+                    cand[r][c] = not cand[r][c]
+        apply_format(cand, mask)
+        score = _qr_penalty(cand)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_grid = cand
+    return best_grid
+
+
+def render_qr_terminal(text, quiet=2, use_color=None):
+    """Render a UTF-8 string as a scannable terminal QR code using half-blocks."""
+    if use_color is None:
+        use_color = bool(CLR_RESET)
+    matrix = _qr_encode_matrix(text)
+    size = len(matrix)
+    total = size + 2 * quiet
+
+    def at(r, c):
+        mr = r - quiet
+        mc = c - quiet
+        if 0 <= mr < size and 0 <= mc < size:
+            return matrix[mr][mc]
+        return False
+
+    lines = []
+    for r in range(0, total, 2):
+        chars = []
+        for c in range(total):
+            top = at(r, c)
+            bot = at(r + 1, c) if r + 1 < total else False
+            if use_color:
+                # Black foreground on bright white background for reliable scanning
+                if top and bot:
+                    chars.append("█")
+                elif top:
+                    chars.append("▀")
+                elif bot:
+                    chars.append("▄")
+                else:
+                    chars.append(" ")
+            else:
+                # Inverted blocks for dark terminals without ANSI color codes
+                if top and bot:
+                    chars.append(" ")
+                elif top:
+                    chars.append("▄")
+                elif bot:
+                    chars.append("▀")
+                else:
+                    chars.append("█")
+        row_str = "".join(chars)
+        if use_color:
+            lines.append(f"\033[107;30m{row_str}\033[0m")
+        else:
+            lines.append(row_str)
+    return "\n".join(lines)
+
+
 def do_verify(target=None):
     pool = load_pool()
     accounts = pool.get("accounts", [])
@@ -2638,6 +3086,14 @@ def do_verify(target=None):
 
     print(f"\n{CLR_GREEN}✓ Security verification URL retrieved:{CLR_RESET}")
     print(f"\n{CLR_BLUE}{v_url}{CLR_RESET}\n")
+
+    try:
+        qr_text = render_qr_terminal(v_url)
+        print(f"{CLR_BOLD}Scan to verify on another device:{CLR_RESET}")
+        print(qr_text)
+        print()
+    except Exception:
+        pass
 
     opened = False
     for opener in ["termux-open-url", "termux-open", "xdg-open", "open"]:
