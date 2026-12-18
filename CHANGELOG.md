@@ -5,6 +5,14 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-19
+
+### Fixed
+- **`agy-pool verify` Crashing After Verification**:
+  - A network error while `verify` refreshed the account (e.g. a dropped TLS connection on the `fetchAvailableModels` fallback) ended the command with a Python traceback, and the account's restriction was never re-checked.
+  - Both refreshes are now guarded. After `[Enter]`, the account is re-checked up to 4 times, 5 seconds apart (`VERIFY_RECHECK_ATTEMPTS`, `VERIFY_RECHECK_DELAY`), until Google confirms the verification, since it can take a few seconds to take effect and the network may drop a request. Failures end with a one-line message instead of a traceback; if the first refresh fails, the last known verification URL is still shown.
+  - Added unit tests for re-checking through network errors until Google accepts the account, for an unreachable Google after `[Enter]`, and for a failed first refresh (174/174 passing).
+
 ## [1.3.2] - 2026-12-19
 
 ### Fixed

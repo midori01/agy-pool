@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -3071,6 +3071,29 @@ def render_qr_terminal(text, quiet=2, use_color=None):
     return "\n".join(lines)
 
 
+VERIFY_RECHECK_ATTEMPTS = 4
+VERIFY_RECHECK_DELAY = 5
+
+
+def _probe_validation_status(account):
+    """Refresh the account's quota and restriction state; returns (stored account, error or None)."""
+    error = None
+    try:
+        query_quota(account)
+    except Exception as e:
+        error = e
+    pool = load_pool()
+    stored = next((a for a in pool.get("accounts", []) if a.get("id") == account.get("id")), account)
+    return stored, error
+
+
+def _short_error(error):
+    reason = getattr(error, "reason", None)
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    return str(reason or error) or type(error).__name__
+
+
 def do_verify(target=None):
     pool = load_pool()
     accounts = pool.get("accounts", [])
@@ -3107,9 +3130,12 @@ def do_verify(target=None):
     print(f"{CLR_YELLOW}Probing latest verification status and URL from Google Cloud Code...{CLR_RESET}")
 
     # Re-probe quota to get latest validation URL or clear restrictions if already solved
-    query_quota(target_acc)
-    refreshed_pool = load_pool()
-    refreshed_acc = next((a for a in refreshed_pool.get("accounts", []) if a.get("id") == target_acc.get("id")), target_acc)
+    refreshed_acc, probe_error = _probe_validation_status(target_acc)
+    if probe_error is not None and refreshed_acc.get("status") != "validation_required":
+        print(f"{CLR_RED}[Error] Could not reach Google to check the account ({_short_error(probe_error)}). Please try again in a moment.{CLR_RESET}\n")
+        return False
+    if probe_error is not None:
+        print(f"{CLR_YELLOW}Could not refresh the account ({_short_error(probe_error)}); using the last known verification URL.{CLR_RESET}")
 
     if refreshed_acc.get("status") != "validation_required":
         print(f"{CLR_GREEN}✓ Account {display_account_name(refreshed_acc)} is verified and fully operational! No verification required.{CLR_RESET}\n")
@@ -3162,13 +3188,24 @@ def do_verify(target=None):
             return False
 
         print(f"\n{CLR_CYAN}Re-probing quota for {disp_target}...{CLR_RESET}")
-        query_quota(refreshed_acc)
-        final_pool = load_pool()
-        final_acc = next((a for a in final_pool.get("accounts", []) if a.get("id") == target_acc.get("id")), target_acc)
-        if final_acc.get("status") != "validation_required":
+        # Google can take a few seconds to accept a verification, and the network may drop a request
+        final_acc, probe_error = refreshed_acc, None
+        for attempt in range(VERIFY_RECHECK_ATTEMPTS):
+            if attempt:
+                try:
+                    time.sleep(VERIFY_RECHECK_DELAY)
+                except KeyboardInterrupt:
+                    print()
+                    break
+            final_acc, probe_error = _probe_validation_status(refreshed_acc)
+            if probe_error is None and final_acc.get("status") != "validation_required":
+                break
+        if probe_error is None and final_acc.get("status") != "validation_required":
             print(f"{CLR_GREEN}{CLR_BOLD}🎉 Verification Successful! Account {display_account_name(final_acc)} is now fully operational!{CLR_RESET}\n")
+        elif probe_error is not None:
+            print(f"{CLR_YELLOW}Could not reach Google to confirm the verification ({_short_error(probe_error)}). Run 'agy-pool status' in a moment to check.{CLR_RESET}\n")
         else:
-            print(f"{CLR_YELLOW}Account still appears restricted. If you just completed verification, wait a few moments and run 'agy-pool quota'.{CLR_RESET}\n")
+            print(f"{CLR_YELLOW}Account still appears restricted. If you just completed verification, wait a few moments and run 'agy-pool status'.{CLR_RESET}\n")
 
 
     return True

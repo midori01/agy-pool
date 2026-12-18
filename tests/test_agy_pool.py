@@ -1085,6 +1085,55 @@ class AgyPoolTest(unittest.TestCase):
         # Ensure QR half-blocks were rendered
         self.assertTrue(any(ch in printed for ch in ("█", "▀", "▄")))
 
+    def _run_interactive_verify(self, outcomes):
+        """Run do_verify on a restricted account; each query_quota call plays the next outcome."""
+        acc = account("a")
+        acc["status"] = "validation_required"
+        acc["validation_url"] = "https://accounts.google.com/verify-test"
+        self.save_accounts([acc])
+        calls = []
+
+        def fake_query(account_data):
+            outcome = outcomes[len(calls)]
+            calls.append(outcome)
+            if outcome == "net":
+                raise urllib.error.URLError(ssl.SSLError("UNEXPECTED_EOF_WHILE_READING"))
+            if outcome == "ok":
+                account_data.pop("status", None)
+                agy_pool._persist_account_fields(account_data, ("status",))
+
+        out = io.StringIO()
+        with mock.patch.object(agy_pool, "query_quota", fake_query), \
+             mock.patch("shutil.which", return_value=None), \
+             mock.patch("sys.stdin.isatty", return_value=True), \
+             mock.patch("builtins.input", return_value=""), \
+             mock.patch.object(agy_pool.time, "sleep"), \
+             contextlib.redirect_stdout(out):
+            res = agy_pool.do_verify("a")
+        return res, calls, out.getvalue()
+
+    def test_do_verify_recheck_survives_network_errors_and_waits_for_google(self):
+        res, calls, printed = self._run_interactive_verify(["restricted", "net", "restricted", "ok"])
+        self.assertTrue(res)
+        self.assertEqual(len(calls), 4)
+        self.assertIn("Verification Successful", printed)
+        self.assertIsNone(agy_pool.load_pool()["accounts"][0].get("status"))
+
+    def test_do_verify_recheck_reports_unreachable_google_without_traceback(self):
+        outcomes = ["restricted"] + ["net"] * agy_pool.VERIFY_RECHECK_ATTEMPTS
+        res, calls, printed = self._run_interactive_verify(outcomes)
+        self.assertTrue(res)
+        self.assertEqual(len(calls), 1 + agy_pool.VERIFY_RECHECK_ATTEMPTS)
+        self.assertIn("Could not reach Google to confirm the verification", printed)
+
+    def test_do_verify_initial_probe_error_is_reported(self):
+        self.save_accounts([account("a")])
+        out = io.StringIO()
+        with mock.patch.object(agy_pool, "query_quota", side_effect=urllib.error.URLError("offline")), \
+             contextlib.redirect_stdout(out):
+            self.assertFalse(agy_pool.do_verify("a"))
+        self.assertIn("Could not reach Google to check the account", out.getvalue())
+
     def test_render_qr_terminal_structure_and_format(self):
         url = "https://accounts.google.com/o/oauth2/auth?client_id=test&redirect_uri=https://example.com"
         grid = agy_pool._qr_encode_matrix(url)
