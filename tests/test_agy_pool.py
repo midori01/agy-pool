@@ -3679,6 +3679,71 @@ class AgyPoolTest(unittest.TestCase):
         self.assertNotIn("status", acc)
         self.assertIsNone(agy_pool.load_pool()["accounts"][0].get("status"))
 
+    def _free_quota_urlopen(self, load_code_assist):
+        def respond(body):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = json.dumps(body).encode()
+            return resp
+
+        def fake(req, timeout=10):
+            endpoint = req.full_url.rsplit(":", 1)[-1]
+            if endpoint == "retrieveUserQuotaSummary":
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(
+                    b'{"error": {"code": 403, "message": "You do not have a valid license of this product."}}'))
+            if endpoint == "fetchAvailableModels":
+                return respond({"models": {"gemini-4-hydrogen-high": {
+                    "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-26T10:00:00Z"}}}})
+            if endpoint == "loadCodeAssist":
+                return respond(load_code_assist)
+            raise AssertionError(endpoint)
+        return fake
+
+    def test_fetch_validation_state(self):
+        def run(body=None, error=None):
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = json.dumps(body).encode()
+            with mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=error or [resp]):
+                return agy_pool.fetch_validation_state({})
+
+        self.assertEqual(run({"cloudaicompanionProject": "p-1", "ineligibleTiers": []}), (False, None))
+        self.assertEqual(run({"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": "VALIDATION_REQUIRED",
+                                                   "validationUrl": "https://accounts.google.com/v"}]}),
+                         (True, "https://accounts.google.com/v"))
+        self.assertIsNone(run({"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": "SOMETHING_ELSE"}]}))
+        self.assertIsNone(run(error=urllib.error.URLError("offline")))
+
+    def test_query_quota_marks_free_account_google_holds_for_validation(self):
+        acc = account("acc_free")
+        self.save_accounts([acc])
+        held = {"ineligibleTiers": [{"tierId": "free-tier", "reasonCode": "VALIDATION_REQUIRED",
+                                     "validationUrl": "https://accounts.google.com/verify-me"}]}
+        with mock.patch.object(agy_pool, "refresh_token", return_value="test-token"), \
+             mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=self._free_quota_urlopen(held)):
+            res = agy_pool.query_quota(acc)
+        self.assertEqual(res.get("plan"), "free")
+        stored = agy_pool.load_pool()["accounts"][0]
+        self.assertEqual(stored.get("status"), "validation_required")
+        self.assertEqual(stored.get("validation_url"), "https://accounts.google.com/verify-me")
+        self.assertGreater(stored.get("rate_limited_until", 0), time.time() + 86000)
+        self.assertEqual(stored["last_quota"].get("plan"), "free")
+
+    def test_query_quota_lifts_validation_once_google_accepts_account(self):
+        acc = account("acc_free")
+        acc["status"] = "validation_required"
+        acc["validation_url"] = "https://accounts.google.com/old"
+        acc["rate_limited_until"] = time.time() + 86400
+        self.save_accounts([acc])
+        usable = {"cloudaicompanionProject": "p-1", "ineligibleTiers": []}
+        with mock.patch.object(agy_pool, "refresh_token", return_value="test-token"), \
+             mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=self._free_quota_urlopen(usable)):
+            agy_pool.query_quota(acc)
+        stored = agy_pool.load_pool()["accounts"][0]
+        self.assertIsNone(stored.get("status"))
+        self.assertIsNone(stored.get("validation_url"))
+        self.assertIsNone(stored.get("rate_limited_until"))
+
     def test_query_quota_fallback_validation_error_classified(self):
         acc = account("acc_unrestricted")
         self.save_accounts([acc])
@@ -3903,8 +3968,8 @@ class AgyPoolTest(unittest.TestCase):
                  mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=fake_urlopen):
                 agy_pool.query_quota(acc)
 
-            self.assertEqual(len(captured_requests), 1)
-            self.assertEqual(captured_requests[0].get_header("User-agent"), agy_pool.DESKTOP_UA)
+            self.assertEqual([r.full_url.rsplit(":", 1)[-1] for r in captured_requests], ["retrieveUserQuotaSummary", "loadCodeAssist"])
+            self.assertEqual({r.get_header("User-agent") for r in captured_requests}, {agy_pool.DESKTOP_UA})
 
             # 2. With env AGY_USER_AGENT override
             captured_requests.clear()
@@ -3913,8 +3978,8 @@ class AgyPoolTest(unittest.TestCase):
                  mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=fake_urlopen):
                 agy_pool.query_quota(acc)
 
-            self.assertEqual(len(captured_requests), 1)
-            self.assertEqual(captured_requests[0].get_header("User-agent"), "EnvOverrideAgent/3.0")
+            self.assertEqual([r.full_url.rsplit(":", 1)[-1] for r in captured_requests], ["retrieveUserQuotaSummary", "loadCodeAssist"])
+            self.assertEqual({r.get_header("User-agent") for r in captured_requests}, {"EnvOverrideAgent/3.0"})
 
             # 3. Default / auto fallback
             captured_requests.clear()
@@ -3924,8 +3989,8 @@ class AgyPoolTest(unittest.TestCase):
                  mock.patch.object(agy_pool.urllib.request, "urlopen", side_effect=fake_urlopen):
                 agy_pool.query_quota(acc)
 
-            self.assertEqual(len(captured_requests), 1)
-            self.assertEqual(captured_requests[0].get_header("User-agent"), agy_pool.DEFAULT_UA)
+            self.assertEqual([r.full_url.rsplit(":", 1)[-1] for r in captured_requests], ["retrieveUserQuotaSummary", "loadCodeAssist"])
+            self.assertEqual({r.get_header("User-agent") for r in captured_requests}, {agy_pool.DEFAULT_UA})
 
 
     def _gen_payload(self, model="gemini-4-neon-medium", level="MEDIUM", max_tokens=262144):

@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -1212,6 +1212,34 @@ def _fetch_available_models_quota(headers, quota_data):
     raise ValueError("model response contained no quota information")
 
 
+def fetch_validation_state(headers):
+    """Ask loadCodeAssist whether Google requires account verification before the account can be used.
+
+    Returns (True, url) when no tier is usable and one is held back for VALIDATION_REQUIRED, (False, None)
+    when the account has a usable Code Assist project, and None when the answer is unavailable or unclear.
+    The quota endpoints cannot tell: a free-tier model list stays readable while generation is refused.
+    """
+    try:
+        req = urllib.request.Request(
+            f"{BACKEND_URL_BASE}/v1internal:loadCodeAssist",
+            data=json.dumps({"metadata": {"ideType": "ANTIGRAVITY"}}).encode(),
+            headers=headers,
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("cloudaicompanionProject"):
+        return (False, None)
+    for tier in data.get("ineligibleTiers") or []:
+        if isinstance(tier, dict) and tier.get("reasonCode") == "VALIDATION_REQUIRED":
+            return (True, tier.get("validationUrl"))
+    return None
+
+
 def query_quota(account, force_refresh_token=False):
     """Refresh cached quota, preserving known windows absent from a partial response."""
     force_refresh = force_refresh_token or (account.get("status") in ("validation_required", "auth_error"))
@@ -1361,11 +1389,22 @@ def query_quota(account, force_refresh_token=False):
     quota_data["updated_at"] = int(time.time())
     account["last_quota"] = quota_data
 
+    validation = fetch_validation_state(headers)
+    if validation is not None and validation[0]:
+        # Google holds the account back until it is verified, whatever its quota says
+        account["status"] = "validation_required"
+        if validation[1]:
+            account["validation_url"] = validation[1]
+        account["rate_limited_until"] = max(account.get("rate_limited_until") or 0, time.time() + 86400)
+        _persist_account_fields(account, ("status", "validation_url", "rate_limited_until", "last_quota"))
+        return quota_data
+
     had_restriction = account.get("status") in ("validation_required", "auth_error")
     # A free-tier quota comes from the model list, which stays readable while generation is refused (e.g. the
-    # free tier awaiting account verification), so it lifts a restriction only once its cooldown has run out
+    # free tier awaiting account verification), so it lifts a restriction only once its cooldown has run out,
+    # unless Google confirms the account is usable again
     if had_restriction and quota_data.get("plan") == "free" and account.get("rate_limited_until", 0) > time.time():
-        had_restriction = False
+        had_restriction = validation is not None and account.get("status") == "validation_required"
     # Quota successfully retrieved! Clear any lingering validation/auth restriction
     if had_restriction:
         account.pop("status", None)

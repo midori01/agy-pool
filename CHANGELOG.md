@@ -5,6 +5,14 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-19
+
+### Fixed
+- **Verification-Required Free Accounts Shown as Ready**:
+  - Free-tier accounts that Google holds back for account verification were shown as `Ready` and stayed in rotation: their quota summary always fails with "no valid license" and the model list used instead stays readable while generation is refused, so a refresh could not tell them apart. Only a refused generation request marked them, and `agy-pool verify` reported them as fine.
+  - Every successful quota refresh now also asks `loadCodeAssist` (new `fetch_validation_state`). When the account has no usable Code Assist project and a tier is held back with `VALIDATION_REQUIRED`, it is marked `validation_required` with the verification URL Google returns, so `status`, rotation and `agy-pool verify` (URL and QR code) see it at once. When Google reports a usable project again, the restriction is lifted on that refresh instead of waiting out the 24-hour cooldown. If the check fails or is inconclusive, the previous behavior applies.
+  - Added unit tests for parsing the eligibility answer, marking a held-back free account and lifting the restriction once Google accepts the account (171/171 passing).
+
 ## [1.3.1] - 2026-12-19
 
 ### Fixed
