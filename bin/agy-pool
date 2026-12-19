@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.3.3"
+VERSION = "1.4.0"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -188,10 +188,11 @@ USER_AGENT_ENV = "AGY_USER_AGENT"
 USER_AGENT_MAX_LEN = 512
 
 # Generation requests that hit HTTP 404 on an account whose model list lacks the requested model
-# are retried on the same account with this model family; the tier follows the requested thinking level.
+# are retried on the same account with a fallback model; the tier follows the requested thinking level.
+# By default (auto) that is the first usable model in the account's recommended model list.
 # A 404 for a model the account does list is transient: the request moves to the next account instead.
 FALLBACK_MODEL_ENV = "AGY_FALLBACK_MODEL"
-DEFAULT_FALLBACK_MODEL = "gemini-4-hydrogen"
+FALLBACK_AUTO = "auto"
 FALLBACK_MODEL_MAX_LEN = 128
 FALLBACK_MODEL_TIERS = ("low", "medium", "high", "xhigh")
 MODEL_UNAVAILABLE_TTL = 3600
@@ -202,6 +203,7 @@ TRANSIENT_404_RETRIES = 2
 SINGLE_TRANSPORT_RETRIES = 2
 CAPACITY_COOLDOWN = 60
 _ACCOUNT_MODELS = {}
+_ACCOUNT_MODEL_RANKING = {}
 _MODEL_MAX_OUTPUT = {}
 _ACCOUNT_MODELS_LOCK = threading.Lock()
 POOL_LOCK = threading.RLock()
@@ -628,11 +630,11 @@ def configured_fallback_model(pool=None):
 
 
 def resolve_fallback_model(pool=None):
-    """Effective fallback model (family or full id), or None when disabled."""
+    """Effective fallback model: FALLBACK_AUTO, a family or full id, or None when disabled."""
     setting = configured_fallback_model(pool)[0]
     if setting == "off":
         return None
-    return setting or DEFAULT_FALLBACK_MODEL
+    return setting or FALLBACK_AUTO
 
 
 def describe_fallback_model(pool=None):
@@ -640,7 +642,7 @@ def describe_fallback_model(pool=None):
     if setting == "off":
         text = "off (pass model-unavailable errors through)"
     elif setting is None:
-        text = f"auto ({DEFAULT_FALLBACK_MODEL}, tier matched to the requested thinking level)"
+        text = "auto (first usable model in the account's recommended list, tier matched to the requested thinking level)"
     else:
         text = setting
     if source == "env":
@@ -658,6 +660,29 @@ def _fallback_tier(model, thinking_level):
     return match.group(1) if match else "medium"
 
 
+def _split_tier(model):
+    match = re.fullmatch(r"(.+)-(low|medium|high|xhigh)", model)
+    return (match.group(1), match.group(2)) if match else (model, None)
+
+
+def _same_family(model, family):
+    return model == family or model.startswith(family + "-")
+
+
+def _pick_tier(family, tier, listed):
+    """The requested tier if listed, else the nearest lower listed tier, else the nearest higher one."""
+    if listed is None or f"{family}-{tier}" in listed:
+        return tier
+    i = FALLBACK_MODEL_TIERS.index(tier)
+    for t in FALLBACK_MODEL_TIERS[i - 1::-1] if i else ():
+        if f"{family}-{t}" in listed:
+            return t
+    for t in FALLBACK_MODEL_TIERS[i + 1:]:
+        if f"{family}-{t}" in listed:
+            return t
+    return tier
+
+
 def payload_model(body):
     """The model id named by a generation payload, or None."""
     try:
@@ -668,10 +693,12 @@ def payload_model(body):
     return model if isinstance(model, str) and model else None
 
 
-def build_fallback_request(body, fallback, available=None):
+def build_fallback_request(body, fallback, available=None, ranking=None):
     """
     Rewrite a generation payload to use the fallback model.
-    `available` is the account's model id set when known; an unlisted xhigh tier then drops to high.
+    `available` is the account's model id set and `ranking` its recommended usable model ids, when known.
+    FALLBACK_AUTO takes the first family in `ranking` (or in shared_model_ranking()) other than the
+    requested one. An unlisted tier drops to the nearest lower listed tier.
     Returns (new_body, original_model, fallback_model), or None when not applicable.
     """
     if not body or not fallback:
@@ -686,23 +713,34 @@ def build_fallback_request(body, fallback, available=None):
     if not isinstance(original, str) or not original:
         return None
 
-    tier_match = re.fullmatch(r"(.+)-(low|medium|high|xhigh)", fallback)
-    family = tier_match.group(1) if tier_match else fallback
-    if original == family or original.startswith(family + "-"):
-        return None
+    ranking = tuple(ranking or ())
+    if fallback == FALLBACK_AUTO:
+        ranking = ranking or shared_model_ranking()
+        family = next((f for f, _ in map(_split_tier, ranking) if not _same_family(original, f)), None)
+        if family is None:
+            return None
+        pinned = None if any(_split_tier(m) == (family, None) for m in ranking) else False
+    else:
+        family, pinned = _split_tier(fallback)
+        pinned = pinned or False
+        if _same_family(original, family):
+            return None
 
     request = payload.get("request")
     gen_config = request.get("generationConfig") if isinstance(request, dict) else None
     thinking = gen_config.get("thinkingConfig") if isinstance(gen_config, dict) else None
     level = thinking.get("thinkingLevel") if isinstance(thinking, dict) else None
 
-    tier = tier_match.group(2) if tier_match else _fallback_tier(original, level)
-    target = fallback if tier_match else f"{family}-{tier}"
-    if (not tier_match and tier == "xhigh" and available is not None
-            and target not in available and f"{family}-high" in available):
-        tier, target = "high", f"{family}-high"
+    if pinned is None:
+        tier, target = None, family
+    elif pinned:
+        tier, target = pinned, fallback
+    else:
+        listed = None if available is None and not ranking else set(available or ()) | set(ranking)
+        tier = _pick_tier(family, _fallback_tier(original, level), listed)
+        target = f"{family}-{tier}"
     payload["model"] = target
-    if isinstance(level, str) and level:
+    if tier and isinstance(level, str) and level:
         thinking["thinkingLevel"] = tier.upper()
     limit = _MODEL_MAX_OUTPUT.get(target)
     if isinstance(gen_config, dict) and limit:
@@ -743,6 +781,51 @@ def cached_account_models(account, now=None):
     return hit[1] if hit and hit[0] > now else None
 
 
+def cached_account_ranking(account, now=None):
+    """The account's cached recommended usable model ids, or () when unknown or expired."""
+    now = time.time() if now is None else now
+    with _ACCOUNT_MODELS_LOCK:
+        hit = _ACCOUNT_MODEL_RANKING.get(_account_key(account))
+    return hit[1] if hit and hit[0] > now else ()
+
+
+def shared_model_ranking(now=None):
+    """Recommended model ids usable on every account with a cached list, in recommended order."""
+    now = time.time() if now is None else now
+    with _ACCOUNT_MODELS_LOCK:
+        rankings = [r for expiry, r in _ACCOUNT_MODEL_RANKING.values() if expiry > now and r]
+    if not rankings:
+        return ()
+    base = min(rankings, key=len)
+    return tuple(m for m in base if all(m in r for r in rankings))
+
+
+def _remember_account_models(account, data):
+    """Cache a fetchAvailableModels response for the account; returns its model id set, or None."""
+    models = data.get("models") if isinstance(data, dict) else None
+    if not isinstance(models, dict):
+        return None
+    ids = frozenset(models)
+    ranking = []
+    sorts = data.get("agentModelSorts")
+    first_sort = sorts[0] if isinstance(sorts, list) and sorts and isinstance(sorts[0], dict) else {}
+    for group in first_sort.get("groups") or []:
+        for model in (group.get("modelIds") or []) if isinstance(group, dict) else []:
+            info = models.get(model) if isinstance(model, str) else None
+            if (isinstance(info, dict) and not info.get("disabled") and not model.endswith("-disabled")
+                    and model not in ranking):
+                ranking.append(model)
+    expiry = time.time() + ACCOUNT_MODELS_TTL
+    with _ACCOUNT_MODELS_LOCK:
+        _ACCOUNT_MODELS[_account_key(account)] = (expiry, ids)
+        _ACCOUNT_MODEL_RANKING[_account_key(account)] = (expiry, tuple(ranking))
+        for name, info in models.items():
+            limit = info.get("maxOutputTokens") if isinstance(info, dict) else None
+            if isinstance(limit, int) and limit > 0:
+                _MODEL_MAX_OUTPUT[name] = limit
+    return ids
+
+
 def fetch_account_models(account, access_token, user_agent):
     """Model ids the account can use (cached for ACCOUNT_MODELS_TTL), or None when the list is unavailable."""
     cached = cached_account_models(account)
@@ -757,19 +840,10 @@ def fetch_account_models(account, access_token, user_agent):
     )
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
-            models = json.loads(resp.read().decode()).get("models")
+            data = json.loads(resp.read().decode())
     except Exception:
         return None
-    if not isinstance(models, dict):
-        return None
-    ids = frozenset(models)
-    with _ACCOUNT_MODELS_LOCK:
-        _ACCOUNT_MODELS[_account_key(account)] = (time.time() + ACCOUNT_MODELS_TTL, ids)
-        for name, info in models.items():
-            limit = info.get("maxOutputTokens") if isinstance(info, dict) else None
-            if isinstance(limit, int) and limit > 0:
-                _MODEL_MAX_OUTPUT[name] = limit
-    return ids
+    return _remember_account_models(account, data)
 
 
 def _error_snippet(err_body, limit=200):
@@ -1187,7 +1261,7 @@ def _apply_quota_exhaustion(account, quota_data):
         _recompute_compat_quota(quota_data)
 
 
-def _fetch_available_models_quota(headers, quota_data):
+def _fetch_available_models_quota(headers, quota_data, account=None):
     req = urllib.request.Request(
         f"{BACKEND_URL_BASE}/v1internal:fetchAvailableModels",
         data=b"{}",
@@ -1196,6 +1270,8 @@ def _fetch_available_models_quota(headers, quota_data):
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
         res = json.loads(resp.read().decode())
+    if account is not None:
+        _remember_account_models(account, res)
     models = res.get("models", {})
     default_model = res.get("defaultAgentModelId")
     candidates = ([default_model] if default_model else []) + [
@@ -1335,7 +1411,7 @@ def query_quota(account, force_refresh_token=False):
             # Free tier: subscription-era windows are gone; only the per-model quota applies
             quota_data = {"plan": "free"}
         try:
-            _fetch_available_models_quota(headers, quota_data)
+            _fetch_available_models_quota(headers, quota_data, account)
         except Exception as fallback_error:
             if isinstance(fallback_error, urllib.error.HTTPError):
                 fb_body = b""
@@ -1380,7 +1456,7 @@ def query_quota(account, force_refresh_token=False):
     except Exception as e:
         quota_error = e
         try:
-            _fetch_available_models_quota(headers, quota_data)
+            _fetch_available_models_quota(headers, quota_data, account)
         except Exception as fallback_error:
             raise fallback_error from quota_error
 
@@ -5625,7 +5701,8 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
             acc = pending.pop(0)
             use_fallback = fallback_req is not None and (
                 _account_key(acc) in forced_fallback or is_model_unavailable(acc, fallback_req[1]))
-            attempt_req = (build_fallback_request(body, fallback, cached_account_models(acc)) or fallback_req) if use_fallback else None
+            attempt_req = (build_fallback_request(body, fallback, cached_account_models(acc), cached_account_ranking(acc))
+                           or fallback_req) if use_fallback else None
             send_body = attempt_req[0] if use_fallback else body
             sent_model = attempt_req[2] if use_fallback else request_model
             model_note = f" [model fallback {attempt_req[1]} -> {attempt_req[2]}]" if use_fallback else ""
@@ -5701,6 +5778,8 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
 
                 if gen_404:
                     available = fetch_account_models(acc, at, client_ua)
+                    if fallback_req is None and fallback:
+                        fallback_req = build_fallback_request(body, fallback, available, cached_account_ranking(acc))
                     if available is not None and sent_model in available:
                         # The account lists the model, so this 404 is not an entitlement failure
                         transient_404s += 1
@@ -5714,7 +5793,7 @@ class SmartProxyHandler(http.server.BaseHTTPRequestHandler):
                         forced_fallback.add(_account_key(acc))
                         pending.insert(0, acc)
                         reason = "not in account model list" if available is not None else "model list unavailable"
-                        sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [MODEL FALLBACK] Account {display_account_name(acc)} cannot use {fallback_req[1]} (HTTP 404, {reason})! Retrying with {(build_fallback_request(body, fallback, available) or fallback_req)[2]} (cached {MODEL_UNAVAILABLE_TTL // 60}m)...\n")
+                        sys.stderr.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [MODEL FALLBACK] Account {display_account_name(acc)} cannot use {fallback_req[1]} (HTTP 404, {reason})! Retrying with {(build_fallback_request(body, fallback, available, cached_account_ranking(acc)) or fallback_req)[2]} (cached {MODEL_UNAVAILABLE_TTL // 60}m)...\n")
                         sys.stderr.flush()
                         continue
 

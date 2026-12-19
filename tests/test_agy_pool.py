@@ -138,6 +138,7 @@ class AgyPoolTest(unittest.TestCase):
         agy_pool._QUOTA_REFRESH_RETRY.clear()
         agy_pool._MODEL_UNAVAILABLE.clear()
         agy_pool._ACCOUNT_MODELS.clear()
+        agy_pool._ACCOUNT_MODEL_RANKING.clear()
         agy_pool._MODEL_MAX_OUTPUT.clear()
         self.refresh_patch = mock.patch.object(agy_pool, "schedule_quota_refresh")
         self.refresh_mock = self.refresh_patch.start()
@@ -4056,6 +4057,72 @@ class AgyPoolTest(unittest.TestCase):
             },
         }
 
+    def test_build_fallback_request_auto_follows_account_ranking(self):
+        auto = agy_pool.FALLBACK_AUTO
+        high = json.dumps(self._gen_payload("gemini-4-neon-high", "HIGH")).encode()
+        ranking = ("gemini-4-neon-high", "gemini-helium-high", "gemini-helium-xhigh",
+                   "gemini-helium-medium", "gemini-helium-low", "gemini-4-hydrogen-high")
+        new_body, original, target = agy_pool.build_fallback_request(high, auto, ranking=ranking)
+        self.assertEqual((original, target), ("gemini-4-neon-high", "gemini-helium-high"))
+        self.assertEqual(json.loads(new_body)["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+
+        xhigh = json.dumps(self._gen_payload("gemini-4-neon-xhigh", "XHIGH")).encode()
+        new_body, _, target = agy_pool.build_fallback_request(
+            xhigh, auto, ranking=("gemini-helium-high", "gemini-helium-medium"))
+        self.assertEqual(target, "gemini-helium-high")
+        self.assertEqual(json.loads(new_body)["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "HIGH")
+        self.assertEqual(agy_pool.build_fallback_request(
+            high, auto, ranking=("gemini-helium-medium", "gemini-helium-low"))[2], "gemini-helium-medium")
+        low = json.dumps(self._gen_payload("gemini-4-neon-low", "LOW")).encode()
+        self.assertEqual(agy_pool.build_fallback_request(
+            low, auto, ranking=("gemini-helium-xhigh", "gemini-helium-high"))[2], "gemini-helium-high")
+
+        self.assertIsNone(agy_pool.build_fallback_request(high, auto))
+        self.assertIsNone(agy_pool.build_fallback_request(high, auto, ranking=("gemini-4-neon-medium",)))
+
+        main = {"models": {m: {} for m in ("gemini-4-neon-high", "gemini-4-carbon-high", "gemini-helium-high",
+                                           "gemini-helium-medium", "gemini-4-hydrogen-high")},
+                "agentModelSorts": [{"groups": [{"modelIds": ["gemini-4-neon-high", "gemini-4-carbon-high",
+                                                              "gemini-helium-high", "gemini-helium-medium",
+                                                              "gemini-4-hydrogen-high"]}]}]}
+        free = {"models": {"gemini-4-neon-disabled": {"disabled": True}, "gemini-4-carbon-high": {"disabled": True},
+                           "gemini-helium-high": {}, "gemini-helium-medium": {}, "gemini-4-hydrogen-high": {}},
+                "agentModelSorts": [{"groups": [{"modelIds": ["gemini-helium-high", "gemini-helium-medium",
+                                                              "gemini-4-hydrogen-high", "gemini-4-carbon-high",
+                                                              "gemini-4-neon-disabled"]}]}]}
+        agy_pool._remember_account_models(account("main"), main)
+        agy_pool._remember_account_models(account("free"), free)
+        self.assertEqual(agy_pool.cached_account_ranking(account("free")),
+                         ("gemini-helium-high", "gemini-helium-medium", "gemini-4-hydrogen-high"))
+        self.assertEqual(agy_pool.shared_model_ranking(),
+                         ("gemini-helium-high", "gemini-helium-medium", "gemini-4-hydrogen-high"))
+        self.assertEqual(agy_pool.build_fallback_request(high, auto)[2], "gemini-helium-high")
+        helium = json.dumps(self._gen_payload("gemini-helium-high", "HIGH")).encode()
+        self.assertEqual(agy_pool.build_fallback_request(helium, auto)[2], "gemini-4-hydrogen-high")
+
+    def test_proxy_model_404_without_any_model_list_passes_through(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("AGY_FALLBACK_MODEL", None)
+            self.save_accounts([account("a")], active="a")
+            bodies = []
+
+            def by_path(handler):
+                if "fetchAvailableModels" in handler.path:
+                    handler.send_response(500)
+                    handler.send_header("Content-Length", "3")
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    handler.wfile.write(b"err")
+                else:
+                    self._capture(bodies, 404, b"nf")(handler)
+
+            proxy = self.start_proxy(Scenario({"*": [by_path for _ in range(4)]}))
+            req = json.dumps(self._gen_payload()).encode()
+            with mock.patch("sys.stderr", io.StringIO()):
+                status, data, _ = self.request(proxy, path="/v1internal:streamGenerateContent?alt=sse", body=req)
+            self.assertEqual((status, data), (404, b"nf"))
+            self.assertEqual([b["model"] for b in bodies], ["gemini-4-neon-medium"])
+
     def test_build_fallback_request(self):
         body = json.dumps(self._gen_payload()).encode()
         new_body, original, target = agy_pool.build_fallback_request(body, "gemini-4-hydrogen")
@@ -4108,7 +4175,7 @@ class AgyPoolTest(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("AGY_FALLBACK_MODEL", None)
             self.save_accounts([account("a")])
-            self.assertEqual(agy_pool.resolve_fallback_model(), "gemini-4-hydrogen")
+            self.assertEqual(agy_pool.resolve_fallback_model(), agy_pool.FALLBACK_AUTO)
 
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
@@ -4117,15 +4184,15 @@ class AgyPoolTest(unittest.TestCase):
             self.assertIsNone(agy_pool.resolve_fallback_model())
 
             with mock.patch("sys.stdout", io.StringIO()):
-                agy_pool.manage_config("fallback", "gemini-4-hydrogen-high")
-            self.assertEqual(agy_pool.resolve_fallback_model(), "gemini-4-hydrogen-high")
+                agy_pool.manage_config("fallback", "gemini-helium-high")
+            self.assertEqual(agy_pool.resolve_fallback_model(), "gemini-helium-high")
 
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
                 with self.assertRaises(SystemExit):
                     agy_pool.manage_config("fallback_model", "bad model\r\n")
             self.assertIn("[Error] Invalid fallback model", buf.getvalue())
-            self.assertEqual(agy_pool.load_pool().get("fallback_model"), "gemini-4-hydrogen-high")
+            self.assertEqual(agy_pool.load_pool().get("fallback_model"), "gemini-helium-high")
 
             with mock.patch("sys.stdout", io.StringIO()):
                 agy_pool.manage_config("fallback_model", "auto")
@@ -4150,29 +4217,30 @@ class AgyPoolTest(unittest.TestCase):
             self.save_accounts([account("b")], active="b")
             agy_pool._ACCOUNT_MODELS["b"] = (
                 time.time() + 600,
-                frozenset({"gemini-4-neon-disabled", "gemini-4-hydrogen-medium"}),
+                frozenset({"gemini-4-neon-disabled", "gemini-helium-medium"}),
             )
+            agy_pool._ACCOUNT_MODEL_RANKING["b"] = (time.time() + 600, ("gemini-helium-medium",))
             bodies = []
             not_found = b'{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}'
             scenario = Scenario({"token-b": [
                 self._capture(bodies, 404, not_found),
-                self._capture(bodies, 200, b"hydrogen-1"),
-                self._capture(bodies, 200, b"hydrogen-2"),
+                self._capture(bodies, 200, b"helium-1"),
+                self._capture(bodies, 200, b"helium-2"),
             ]})
             proxy = self.start_proxy(scenario)
             path = "/v1internal:streamGenerateContent?alt=sse"
             req = json.dumps(self._gen_payload()).encode()
 
             status, data, _ = self.request(proxy, path=path, body=req)
-            self.assertEqual((status, data), (200, b"hydrogen-1"))
-            self.assertEqual([b["model"] for b in bodies], ["gemini-4-neon-medium", "gemini-4-hydrogen-medium"])
+            self.assertEqual((status, data), (200, b"helium-1"))
+            self.assertEqual([b["model"] for b in bodies], ["gemini-4-neon-medium", "gemini-helium-medium"])
             self.assertEqual(bodies[1]["request"]["generationConfig"]["maxOutputTokens"], 262144)
             self.assertTrue(agy_pool.is_model_unavailable(account("b"), "gemini-4-neon-medium"))
 
             status, data, _ = self.request(proxy, path=path, body=req)
-            self.assertEqual((status, data), (200, b"hydrogen-2"))
+            self.assertEqual((status, data), (200, b"helium-2"))
             self.assertEqual(len(bodies), 3)
-            self.assertEqual(bodies[2]["model"], "gemini-4-hydrogen-medium")
+            self.assertEqual(bodies[2]["model"], "gemini-helium-medium")
 
             self.assertFalse(agy_pool.is_model_unavailable(account("b"), "gemini-4-neon-medium",
                                                             now=time.time() + agy_pool.MODEL_UNAVAILABLE_TTL + 1))
@@ -4266,14 +4334,16 @@ class AgyPoolTest(unittest.TestCase):
             gen_bodies = []
             gen_statuses = [
                 (404, b'{"error":{"code":404,"message":"Not found","status":"NOT_FOUND"}}'),
-                (200, b"hydrogen-1"),
-                (200, b"hydrogen-2"),
+                (200, b"helium-1"),
+                (200, b"helium-2"),
             ]
             model_list = json.dumps({
                 "models": {
-                    "gemini-4-hydrogen-medium": {"maxOutputTokens": 1000},
-                    "gemini-4-neon-disabled": {},
-                }
+                    "gemini-helium-medium": {"maxOutputTokens": 1000},
+                    "gemini-4-neon-disabled": {"disabled": True},
+                },
+                "agentModelSorts": [{"displayName": "Recommended", "groups": [
+                    {"modelIds": ["gemini-4-neon-disabled", "gemini-helium-medium"]}]}],
             }).encode()
 
             def by_path(handler):
@@ -4296,28 +4366,30 @@ class AgyPoolTest(unittest.TestCase):
             with mock.patch("sys.stderr", err_buf):
                 status, data, _ = self.request(proxy, path=path, body=req)
 
-            self.assertEqual((status, data), (200, b"hydrogen-1"))
-            self.assertEqual([b["model"] for b in gen_bodies], ["gemini-4-neon-medium", "gemini-4-hydrogen-medium"])
+            self.assertEqual((status, data), (200, b"helium-1"))
+            self.assertEqual([b["model"] for b in gen_bodies], ["gemini-4-neon-medium", "gemini-helium-medium"])
             self.assertEqual(gen_bodies[1]["request"]["generationConfig"]["maxOutputTokens"], 1000)
-            self.assertIn("gemini-4-hydrogen-medium", agy_pool.cached_account_models(account("a")))
+            self.assertIn("gemini-helium-medium", agy_pool.cached_account_models(account("a")))
+            self.assertEqual(agy_pool.cached_account_ranking(account("a")), ("gemini-helium-medium",))
             self.assertIn("not in account model list", err_buf.getvalue())
 
             fetch_calls_before = sum(1 for _, p, _ in scenario.calls if "fetchAvailableModels" in p)
             self.assertEqual(fetch_calls_before, 1)
 
             status, data, _ = self.request(proxy, path=path, body=req)
-            self.assertEqual((status, data), (200, b"hydrogen-2"))
+            self.assertEqual((status, data), (200, b"helium-2"))
             self.assertEqual(len(gen_bodies), 3)
-            self.assertEqual(gen_bodies[2]["model"], "gemini-4-hydrogen-medium")
+            self.assertEqual(gen_bodies[2]["model"], "gemini-helium-medium")
             fetch_calls_after = sum(1 for _, p, _ in scenario.calls if "fetchAvailableModels" in p)
             self.assertEqual(fetch_calls_after, 1)
 
-    def test_proxy_model_list_unavailable_still_falls_back(self):
+    def test_proxy_model_list_unavailable_falls_back_to_shared_ranking(self):
         with mock.patch.dict(os.environ):
             os.environ.pop("AGY_FALLBACK_MODEL", None)
             self.save_accounts([account("a")], active="a")
+            agy_pool._ACCOUNT_MODEL_RANKING["other"] = (time.time() + 600, ("gemini-helium-high", "gemini-helium-medium"))
             gen_bodies = []
-            gen_statuses = [(404, b"nf"), (200, b"hydrogen-ok")]
+            gen_statuses = [(404, b"nf"), (200, b"helium-ok")]
 
             def by_path(handler):
                 if "fetchAvailableModels" in handler.path:
@@ -4338,8 +4410,8 @@ class AgyPoolTest(unittest.TestCase):
             with mock.patch("sys.stderr", err_buf):
                 status, data, _ = self.request(proxy, path="/v1internal:streamGenerateContent?alt=sse", body=req)
 
-            self.assertEqual((status, data), (200, b"hydrogen-ok"))
-            self.assertEqual([b["model"] for b in gen_bodies], ["gemini-4-neon-medium", "gemini-4-hydrogen-medium"])
+            self.assertEqual((status, data), (200, b"helium-ok"))
+            self.assertEqual([b["model"] for b in gen_bodies], ["gemini-4-neon-medium", "gemini-helium-medium"])
             self.assertIn("model list unavailable", err_buf.getvalue())
 
     def test_proxy_fallback_model_request_404_not_rewritten(self):
@@ -4351,11 +4423,11 @@ class AgyPoolTest(unittest.TestCase):
             bodies = []
             scenario = Scenario({"*": [self._capture(bodies, 404, b"nf"), self._capture(bodies, 200, b"unused")]})
             proxy = self.start_proxy(scenario)
-            req = json.dumps(self._gen_payload("gemini-4-hydrogen-medium", "MEDIUM")).encode()
+            req = json.dumps(self._gen_payload("gemini-helium-medium", "MEDIUM")).encode()
 
             status, data, _ = self.request(proxy, path="/v1internal:streamGenerateContent?alt=sse", body=req)
             self.assertEqual((status, data), (404, b"nf"))
-            self.assertEqual([b["model"] for b in bodies], ["gemini-4-hydrogen-medium"])
+            self.assertEqual([b["model"] for b in bodies], ["gemini-helium-medium"])
 
     def test_query_quota_license_403_discards_expired_and_other_windows(self):
         now = time.time()

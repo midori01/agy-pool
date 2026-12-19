@@ -1,6 +1,6 @@
 # agy-pool: Antigravity Multi-Account Quota Pool & Intelligent Load Balancer Suite
 
-[![Version](https://img.shields.io/badge/version-1.3.3-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Termux%20%7C%20Linux%20%7C%20macOS-green.svg)](#)
 [![Python: 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](#)
@@ -103,16 +103,17 @@ export AGY_USER_AGENT="desktop"
 ### Per-Account Model Fallback
 
 Not every account in a pool can use every model. When a rotated account answers a generation request with HTTP 404 (`NOT_FOUND`), the gateway logs the error snippet, checks the account's available models via `fetchAvailableModels` (cached for 30 minutes), and decides whether the failure is an entitlement gap or a transient error:
-- **`auto`** (default): Falls back to `gemini-4-hydrogen`, keeping the requested tier (`low` / `medium` / `high` / `xhigh`; `MAX` maps to `xhigh`). If the account's model list lacks `xhigh` but includes `high`, `xhigh` automatically drops to `high`. `thinkingLevel` is rewritten to match and `maxOutputTokens` is capped at the fallback model's advertised limit when known (otherwise left unchanged).
-- **Model id**: A family (`gemini-4-hydrogen`) keeps tier matching; a full id (`gemini-4-hydrogen-high`) pins the tier.
+- **`auto`** (default): Falls back to the first usable model in the account's own recommended model list (`agentModelSorts` from `fetchAvailableModels`, the order of the model picker), skipping disabled models and the requested model's family, so no model name is hardcoded. When that account's list is not known yet, the models every known account can use are taken, in recommended order; with no list at all the 404 passes through. The list is also refreshed with free accounts' quota checks.
+- **Tier**: The requested tier (`low` / `medium` / `high` / `xhigh`; `MAX` maps to `xhigh`) is kept. If the fallback model lacks it, the nearest lower listed tier is used (`xhigh` → `high` → `medium` → `low`), then the nearest higher one. `thinkingLevel` is rewritten to match and `maxOutputTokens` is capped at the fallback model's advertised limit when known (otherwise left unchanged).
+- **Model id**: A family (`gemini-helium`) keeps tier matching; a full id (`gemini-helium-high`) pins the tier.
 - **`off`**: Passes model-unavailable errors through unchanged.
 
 Accounts that can use the requested model are never rewritten. When an account's model list confirms it lacks the requested model (or the model list is unavailable), the 404 is remembered per account and model for 60 minutes, so later requests on that account go straight to the fallback model. If the account does list the requested model, the 404 is treated as transient and retried on up to 2 other accounts before passing the 404 through to the client.
 
 ```bash
 agy-pool config fallback_model auto
-agy-pool config fallback_model gemini-4-hydrogen
-agy-pool config fallback_model gemini-4-hydrogen-high
+agy-pool config fallback_model gemini-helium
+agy-pool config fallback_model gemini-helium-high
 agy-pool config fallback_model off
 
 # Environment variable override

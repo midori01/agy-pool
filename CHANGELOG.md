@@ -5,6 +5,15 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-19
+
+### Changed
+- **Fallback Model Follows Each Account's Model List**:
+  - `fallback_model` `auto` (the default) no longer hardcodes `gemini-4-hydrogen`. When a rotated account cannot use the requested model, the request falls back to the first usable model in that account's recommended model list (`agentModelSorts` from `fetchAvailableModels`, the order of Antigravity's model picker), skipping disabled models and the requested model's family. Today that is Gemini Helium on every non-main account, and it follows Google's list as models change.
+  - The requested thinking tier is kept; if the fallback model lacks it, the nearest lower tier is used (`xhigh` → `high` → `medium` → `low`), then the nearest higher one. This also applies to a configured model family.
+  - Before an account's own list is known, the models every known account can use are taken in recommended order; with no list at all the 404 passes through. Free accounts' quota checks now refresh the cached list.
+  - Added unit tests for ranking-based selection, tier step-down, the shared ranking, and a 404 with no model list (176/176 passing).
+
 ## [1.3.3] - 2026-12-19
 
 ### Fixed
