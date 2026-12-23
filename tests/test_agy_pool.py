@@ -3829,17 +3829,43 @@ class AgyPoolTest(unittest.TestCase):
         self.assertEqual(stored.get("status"), "validation_required")
         self.assertEqual(stored.get("validation_url"), "https://accounts.google.com/test-verify")
 
+    def test_agy_version_is_queried_lazily_and_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = os.path.join(tmp, "calls")
+            fake_agy = os.path.join(tmp, "agy")
+            with open(fake_agy, "w") as f:
+                f.write(f'#!/bin/sh\necho x >> "{calls}"\necho 9.8.7\n')
+            os.chmod(fake_agy, 0o755)
+            env = dict(os.environ, AGY_BIN=fake_agy)
+            subprocess.run(["python3", SCRIPT, "--version"], env=env, check=True, capture_output=True)
+            self.assertFalse(os.path.exists(calls))
+
+            with mock.patch.dict(os.environ, {"AGY_BIN": fake_agy}), \
+                    mock.patch.object(agy_pool, "_DEFAULT_UA", None):
+                results = []
+                threads = [threading.Thread(target=lambda: results.append(agy_pool.default_user_agent()))
+                           for _ in range(4)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+            self.assertEqual(len(results), 4)
+            self.assertEqual(len(set(results)), 1)
+            self.assertTrue(results[0].startswith("antigravity/cli/9.8.7 "))
+            with open(calls) as f:
+                self.assertEqual(f.read(), "x\n")
+
     def test_user_agent_constants_and_arch(self):
         with mock.patch.dict(os.environ):
             os.environ.pop("AGY_USER_AGENT", None)
             self.assertEqual(agy_pool.AGY_CLI_CL, "1005129088")
             self.assertEqual(agy_pool.DESKTOP_HUB_VERSION, "2.26.0")
             self.assertEqual(agy_pool.DESKTOP_HUB_CL, "1005016104")
-            self.assertIn("cl=1005129088", agy_pool.DEFAULT_UA)
+            self.assertIn("cl=1005129088", agy_pool.default_user_agent())
             self.assertIn("cl=1005016104", agy_pool.DESKTOP_UA)
-            self.assertNotIn("os_type=android", agy_pool.DEFAULT_UA)
+            self.assertNotIn("os_type=android", agy_pool.default_user_agent())
             self.assertNotIn("os_type=android", agy_pool.DESKTOP_UA)
-            self.assertTrue(agy_pool.DEFAULT_UA.startswith("antigravity/cli/"))
+            self.assertTrue(agy_pool.default_user_agent().startswith("antigravity/cli/"))
             self.assertTrue(agy_pool.DESKTOP_UA.startswith("antigravity/hub/2.26.0"))
             self.assertEqual(agy_pool.USER_AGENT_ENV, "AGY_USER_AGENT")
             self.assertEqual(agy_pool.USER_AGENT_MAX_LEN, 512)
@@ -3882,15 +3908,15 @@ class AgyPoolTest(unittest.TestCase):
             # auto with "python-requests/2" or "" or None -> DEFAULT_UA
             self.assertEqual(
                 agy_pool.resolve_user_agent("python-requests/2", pool={}),
-                agy_pool.DEFAULT_UA
+                agy_pool.default_user_agent()
             )
             self.assertEqual(
                 agy_pool.resolve_user_agent("", pool={}),
-                agy_pool.DEFAULT_UA
+                agy_pool.default_user_agent()
             )
             self.assertEqual(
                 agy_pool.resolve_user_agent(None, pool={}),
-                agy_pool.DEFAULT_UA
+                agy_pool.default_user_agent()
             )
 
             # desktop -> DESKTOP_UA even if client sent an antigravity UA
@@ -4040,7 +4066,7 @@ class AgyPoolTest(unittest.TestCase):
                 agy_pool.query_quota(acc)
 
             self.assertEqual([r.full_url.rsplit(":", 1)[-1] for r in captured_requests], ["retrieveUserQuotaSummary", "loadCodeAssist"])
-            self.assertEqual({r.get_header("User-agent") for r in captured_requests}, {agy_pool.DEFAULT_UA})
+            self.assertEqual({r.get_header("User-agent") for r in captured_requests}, {agy_pool.default_user_agent()})
 
 
     def _gen_payload(self, model="gemini-4-neon-medium", level="MEDIUM", max_tokens=262144):

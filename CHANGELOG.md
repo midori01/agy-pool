@@ -5,6 +5,14 @@ All notable changes to the `agy-pool` project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-23
+
+### Fixed
+- **Slow Startup of Every Command**:
+  - Every `agy-pool` command, including launching `agy` through the pool, ran `agy --version` while loading, only to prepare the fallback User-Agent. That process took most of the startup time even though few commands use the result.
+  - The version is now looked up on first use (new `default_user_agent`) and once per process, also when several accounts refresh their quota at the same time. The User-Agent itself is unchanged.
+  - Added a unit test for the lazy, single lookup (177/177 passing).
+
 ## [1.4.0] - 2026-12-19
 
 ### Changed

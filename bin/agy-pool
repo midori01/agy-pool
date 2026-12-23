@@ -65,7 +65,7 @@ except ImportError:
     HAS_TERMIOS = False
 
 # ----------------- Constants & Configuration -----------------
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 QUOTA_FRESH_MAX_AGE = 60
 QUOTA_AGING_MAX_AGE = 300
 _QUOTA_REFRESH_LOCK = threading.Lock()
@@ -164,7 +164,6 @@ def get_installed_agy_version():
             pass
     return "1.2.2"
 
-INSTALLED_AGY_VER = get_installed_agy_version()
 _machine = platform.machine()
 if _machine in ("aarch64", "arm64"):
     ARCH = "arm64"
@@ -177,7 +176,16 @@ OS_TYPE = "linux" if platform.system().lower() in ("linux", "android") else plat
 
 # Build changelist reported by the native agy CLI 1.4.6 User-Agent, used only for the synthesized fallback UA.
 AGY_CLI_CL = "1005129088"
-DEFAULT_UA = f"antigravity/cli/{INSTALLED_AGY_VER} (aidev_client; os_type={OS_TYPE}; arch={ARCH}; cl={AGY_CLI_CL}; auth_method=consumer)"
+_DEFAULT_UA = None
+_DEFAULT_UA_LOCK = threading.Lock()
+
+def default_user_agent():
+    """Synthesize the fallback UA on first use, since asking agy for its version spawns a process."""
+    global _DEFAULT_UA
+    with _DEFAULT_UA_LOCK:
+        if _DEFAULT_UA is None:
+            _DEFAULT_UA = f"antigravity/cli/{get_installed_agy_version()} (aidev_client; os_type={OS_TYPE}; arch={ARCH}; cl={AGY_CLI_CL}; auth_method=consumer)"
+        return _DEFAULT_UA
 
 # Mirrors the Antigravity desktop app ("hub") User-Agent.
 DESKTOP_HUB_VERSION = "2.26.0"
@@ -570,14 +578,14 @@ def resolve_user_agent(client_ua=None, pool=None):
         return setting
     if client_ua and client_ua.startswith("antigravity/"):
         return client_ua
-    return DEFAULT_UA
+    return default_user_agent()
 
 
 def describe_user_agent(pool=None):
     """Human-readable description of the effective User-Agent setting."""
     setting, source = configured_user_agent(pool)
     if setting is None:
-        text = f"auto (pass-through native client UA, fallback: {DEFAULT_UA})"
+        text = f"auto (pass-through native client UA, fallback: {default_user_agent()})"
     elif setting == "desktop":
         text = f"desktop ({DESKTOP_UA})"
     else:
